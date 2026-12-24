@@ -1,0 +1,81 @@
+diff --git "a/C:\\Users\\10934\\Desktop\\\345\244\247\344\270\211\344\270\212\\\344\275\223\347\263\273\347\273\223\346\236\204\347\240\224\350\256\250\350\257\276\\\344\273\273\345\212\2418\\prj2_42_2024K8009929008\\myCPU/mycpu_top.v" "b/C:\\Users\\10934\\Desktop\\\345\244\247\344\270\211\344\270\212\\\344\275\223\347\263\273\347\273\223\346\236\204\347\240\224\350\256\250\350\257\276\\\344\273\273\345\212\2419\\prj2_42_2024K8009929008\\myCPU/mycpu_top.v"
+index 1de2064..9b7c5e6 100644
+--- "a/C:\\Users\\10934\\Desktop\\\345\244\247\344\270\211\344\270\212\\\344\275\223\347\263\273\347\273\223\346\236\204\347\240\224\350\256\250\350\257\276\\\344\273\273\345\212\2418\\prj2_42_2024K8009929008\\myCPU/mycpu_top.v"
++++ "b/C:\\Users\\10934\\Desktop\\\345\244\247\344\270\211\344\270\212\\\344\275\223\347\263\273\347\273\223\346\236\204\347\240\224\350\256\250\350\257\276\\\344\273\273\345\212\2419\\prj2_42_2024K8009929008\\myCPU/mycpu_top.v"
+@@ -154,11 +154,14 @@ wire [31:0] rf_rdata2;
+ wire        rf_we;
+ wire [ 4:0] rf_waddr;
+ wire [31:0] rf_wdata;
++wire [31:0] final_result;
+ 
+ wire        rj_eq_rd;
+ wire        src1_need;
+ wire        src2_need;
+ wire [ 4:0] src2_reg;
++wire [31:0] rj_forward_value;
++wire [31:0] rkd_forward_value;
+ wire [31:0] alu_src1_pre;
+ wire [31:0] alu_src2_pre;
+ wire        raw_stall;
+@@ -277,10 +280,19 @@ assign src2_need = inst_add_w  | inst_sub_w | inst_slt  | inst_sltu |
+                    inst_nor    | inst_and   | inst_or   | inst_xor  |
+                    inst_st_w   | inst_beq   | inst_bne;
+ assign src2_reg  = src_reg_is_rd ? rd : rk;
+-assign alu_src1_pre = src1_is_pc  ? id_pc : (src1_need ? rj_value  : 32'b0);
+-assign alu_src2_pre = src2_is_imm ? imm   : (src2_need ? rkd_value : 32'b0);
+ 
+-assign rj_eq_rd = (rj_value == rkd_value);
++assign rj_forward_value  = (src1_need && (rj       != 5'b0) && ex_valid  && ex_gr_we  && !ex_res_from_mem  && (rj       == ex_dest )) ? alu_result     :
++                           (src1_need && (rj       != 5'b0) && mem_valid && mem_gr_we && !mem_res_from_mem && (rj       == mem_dest)) ? mem_alu_result :
++                           (src1_need && (rj       != 5'b0) && wb_valid  && wb_gr_we                       && (rj       == wb_dest )) ? final_result    :
++                                                                                                                                        rj_value;
++assign rkd_forward_value = (src2_need && (src2_reg != 5'b0) && ex_valid  && ex_gr_we  && !ex_res_from_mem  && (src2_reg == ex_dest )) ? alu_result     :
++                           (src2_need && (src2_reg != 5'b0) && mem_valid && mem_gr_we && !mem_res_from_mem && (src2_reg == mem_dest)) ? mem_alu_result :
++                           (src2_need && (src2_reg != 5'b0) && wb_valid  && wb_gr_we                       && (src2_reg == wb_dest )) ? final_result    :
++                                                                                                                                        rkd_value;
++assign alu_src1_pre = src1_is_pc  ? id_pc : (src1_need ? rj_forward_value  : 32'b0);
++assign alu_src2_pre = src2_is_imm ? imm   : (src2_need ? rkd_forward_value : 32'b0);
++
++assign rj_eq_rd = (rj_forward_value == rkd_forward_value);
+ assign br_taken = (   inst_beq  &&  rj_eq_rd
+                    || inst_bne  && !rj_eq_rd
+                    || inst_jirl
+@@ -288,7 +300,7 @@ assign br_taken = (   inst_beq  &&  rj_eq_rd
+                    || inst_b
+                   ) && id_valid && !stall;
+ assign br_target = (inst_beq || inst_bne || inst_bl || inst_b) ? (id_pc + br_offs) :
+-                                                             (rj_value + jirl_offs);
++                                                             (rj_forward_value + jirl_offs);
+ 
+ // ID/EX pipeline register
+ reg         ex_valid;
+@@ -333,7 +345,7 @@ always @(posedge clk) begin
+         ex_alu_op       <= alu_op;
+         ex_alu_src1     <= alu_src1_pre;
+         ex_alu_src2     <= alu_src2_pre;
+-        ex_rkd_value    <= rkd_value;
++        ex_rkd_value    <= rkd_forward_value;
+         ex_res_from_mem <= res_from_mem;
+         ex_gr_we        <= gr_we;
+         ex_mem_we       <= mem_we;
+@@ -418,16 +430,13 @@ always @(posedge clk) begin
+ end
+ 
+ assign raw_stall = id_valid &&
+-                  ((src1_need && (rj       != 5'b0) && ex_valid  && ex_gr_we  && (rj       == ex_dest )) ||
+-                   (src1_need && (rj       != 5'b0) && mem_valid && mem_gr_we && (rj       == mem_dest)) ||
+-                   (src1_need && (rj       != 5'b0) && wb_valid  && wb_gr_we  && (rj       == wb_dest )) ||
+-                   (src2_need && (src2_reg != 5'b0) && ex_valid  && ex_gr_we  && (src2_reg == ex_dest )) ||
+-                   (src2_need && (src2_reg != 5'b0) && mem_valid && mem_gr_we && (src2_reg == mem_dest)) ||
+-                   (src2_need && (src2_reg != 5'b0) && wb_valid  && wb_gr_we  && (src2_reg == wb_dest )));
++                  ((src1_need && (rj       != 5'b0) && ex_valid  && ex_gr_we  && ex_res_from_mem  && (rj       == ex_dest )) ||
++                   (src1_need && (rj       != 5'b0) && mem_valid && mem_gr_we && mem_res_from_mem && (rj       == mem_dest)) ||
++                   (src2_need && (src2_reg != 5'b0) && ex_valid  && ex_gr_we  && ex_res_from_mem  && (src2_reg == ex_dest )) ||
++                   (src2_need && (src2_reg != 5'b0) && mem_valid && mem_gr_we && mem_res_from_mem && (src2_reg == mem_dest)));
+ assign stall = raw_stall;
+ 
+ // WB stage. BRAM read data is valid one cycle after the MEM request.
+-wire [31:0] final_result;
+ assign final_result = wb_res_from_mem ? data_sram_rdata : wb_alu_result;
+ 
+ assign rf_we    = wb_valid && wb_gr_we;

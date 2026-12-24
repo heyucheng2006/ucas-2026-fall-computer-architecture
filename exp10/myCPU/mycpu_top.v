@@ -1,0 +1,647 @@
+module mycpu_top(
+    input  wire        clk,
+    input  wire        resetn,
+    // inst sram interface
+    output wire        inst_sram_en,
+    output wire [3:0]  inst_sram_we,
+    output wire [31:0] inst_sram_addr,
+    output wire [31:0] inst_sram_wdata,
+    input  wire [31:0] inst_sram_rdata,
+    // data sram interface
+    output wire        data_sram_en,
+    output wire [3:0]  data_sram_we,
+    output wire [31:0] data_sram_addr,
+    output wire [31:0] data_sram_wdata,
+    input  wire [31:0] data_sram_rdata,
+    // trace debug interface
+    output wire [31:0] debug_wb_pc,
+    output wire [ 3:0] debug_wb_rf_we,
+    output wire [ 4:0] debug_wb_rf_wnum,
+    output wire [31:0] debug_wb_rf_wdata
+);
+reg         reset;
+always @(posedge clk) reset <= ~resetn;
+
+reg         valid;
+always @(posedge clk) begin
+    if (reset) begin
+        valid <= 1'b0;
+    end
+    else begin
+        valid <= 1'b1;
+    end
+end
+
+wire [31:0] seq_pc;
+wire [31:0] nextpc;
+wire        br_taken;
+wire [31:0] br_target;
+wire        stall;
+wire        div_busy;   //exp10：EX段除法未完成（EX段阻塞，MEM/WB正常流走）
+reg         br_taken_r;
+reg  [31:0] pc;
+reg  [31:0] if_pc_r;
+reg  [31:0] id_pc;
+reg  [31:0] id_inst;
+
+wire [11:0] alu_op;
+wire        load_op;
+wire        src1_is_pc;
+wire        src2_is_imm;
+wire        res_from_mem;
+wire        dst_is_r1;
+wire        gr_we;
+wire        mem_we;
+wire        src_reg_is_rd;
+wire [4: 0] dest;
+wire [31:0] rj_value;
+wire [31:0] rkd_value;
+wire [31:0] imm;
+wire [31:0] br_offs;
+wire [31:0] jirl_offs;
+
+wire [ 5:0] op_31_26;
+wire [ 3:0] op_25_22;
+wire [ 1:0] op_21_20;
+wire [ 4:0] op_19_15;
+wire [ 4:0] rd;
+wire [ 4:0] rj;
+wire [ 4:0] rk;
+wire [11:0] i12;
+wire [19:0] i20;
+wire [15:0] i16;
+wire [25:0] i26;
+
+wire [63:0] op_31_26_d;
+wire [15:0] op_25_22_d;
+wire [ 3:0] op_21_20_d;
+wire [31:0] op_19_15_d;
+
+wire        inst_add_w;
+wire        inst_sub_w;
+wire        inst_slt;
+wire        inst_sltu;
+wire        inst_nor;
+wire        inst_and;
+wire        inst_or;
+wire        inst_xor;
+wire        inst_slli_w;
+wire        inst_srli_w;
+wire        inst_srai_w;
+wire        inst_addi_w;
+wire        inst_ld_w;
+wire        inst_st_w;
+wire        inst_jirl;
+wire        inst_b;
+wire        inst_bl;
+wire        inst_beq;
+wire        inst_bne;
+wire        inst_lu12i_w;
+//exp10新增：算术逻辑运算类指令
+wire        inst_slti;
+wire        inst_sltui;
+wire        inst_andi;
+wire        inst_ori;
+wire        inst_xori;
+wire        inst_sll_w;
+wire        inst_srl_w;
+wire        inst_sra_w;
+wire        inst_pcaddu12i;
+//exp10新增：乘除法运算类指令
+wire        inst_mul_w;
+wire        inst_mulh_w;
+wire        inst_mulh_wu;
+wire        inst_div_w;
+wire        inst_div_wu;
+wire        inst_mod_w;
+wire        inst_mod_wu;
+
+wire        need_ui5;
+wire        need_si12;
+wire        need_ui12;
+wire        need_si16;
+wire        need_si20;
+wire        need_si26;
+wire        src2_is_4;
+
+//exp10新增：乘除法流水控制标志（ID级组合）
+wire        is_mul;         //乘法指令（占EX/MEM两级流水）
+wire        is_div;         //除法指令（EX段阻塞至完成）
+wire        is_mod;         //mod指令（除法结果选余数）
+wire        div_signed;     //有符号除法
+wire        mul_signed;     //有符号乘法（仅mulh.w需要，mul.w低32位与符号无关）
+wire        mul_hi;         //取乘积高32位（mulh.w/mulh.wu）
+
+wire [ 4:0] rf_raddr1;
+wire [31:0] rf_rdata1;
+wire [ 4:0] rf_raddr2;
+wire [31:0] rf_rdata2;
+wire        rf_we   ;
+wire [ 4:0] rf_waddr;
+wire [31:0] rf_wdata;
+
+wire [31:0] alu_src1   ;
+wire [31:0] alu_src2   ;
+wire [31:0] alu_result ;
+
+wire [31:0] mem_result;
+
+/* answer
+ * bug：final_result未定义
+ */
+wire [31:0] final_result;
+
+assign seq_pc       = pc + 3'h4;
+assign nextpc       = br_taken ? br_target : seq_pc;
+
+always @(posedge clk) begin
+    if (reset) begin
+        pc <= 32'h1c000000;     //复位向量，流水线下不能沿用0x1bfffffc的trick
+    end
+    else if (stall || div_busy) begin
+        pc <= pc;               //阻塞/除法冻结：冻结取指PC
+    end
+    else begin
+        pc <= nextpc;
+    end
+end
+
+assign inst_sram_en    = 1'b1;
+assign inst_sram_we    = 4'b0;
+//阻塞期间pc冻结，BRAM同步读会重复读冻结地址，rdata将越过后一条指令
+//改读if_pc_r，使rdata稳定保持等待进入ID的那条指令
+assign inst_sram_addr  = (stall || div_busy) ? if_pc_r : pc;
+assign inst_sram_wdata = 32'b0;
+
+//指令RAM为同步读，id_inst滞后pc两拍
+//if_pc_r使id_pc同样滞后pc两拍，与id_inst对齐
+//reset||!valid多冲刷一拍，清掉复位期间BRAM的脏读
+always @(posedge clk) begin
+    if (reset) begin
+        if_pc_r <= 32'h1c000000;
+    end
+    else if (stall || div_busy) begin
+        if_pc_r <= if_pc_r;     //阻塞/除法冻结：与pc同步冻结
+    end
+    else begin
+        if_pc_r <= pc;
+    end
+end
+
+always @(posedge clk) begin
+    if (reset || !valid) begin
+        id_pc   <= 32'h1c000000;
+        id_inst <= 32'h0;   //全0译码为add.w r0,r0,r0，无副作用
+    end
+    else if (stall || div_busy) begin
+        id_pc   <= id_pc;   //阻塞/除法冻结：ID段指令原地等待
+        id_inst <= id_inst;
+    end
+    else if (br_taken || br_taken_r) begin
+        //取消：IF为两级流水，跳转后连冲两拍错误路径指令
+        id_pc   <= 32'h1c000000;
+        id_inst <= 32'h0;
+    end
+    else begin
+        id_pc   <= if_pc_r;
+        id_inst <= inst_sram_rdata;
+    end
+end
+
+always @(posedge clk) begin
+    if (reset) begin
+        br_taken_r <= 1'b0;
+    end
+    else begin
+        br_taken_r <= br_taken;    //第二拍冲刷
+    end
+end
+
+assign op_31_26  = id_inst[31:26];
+assign op_25_22  = id_inst[25:22];
+assign op_21_20  = id_inst[21:20];
+assign op_19_15  = id_inst[19:15];
+
+assign rd   = id_inst[ 4: 0];
+assign rj   = id_inst[ 9: 5];
+assign rk   = id_inst[14:10];
+
+assign i12  = id_inst[21:10];
+assign i20  = id_inst[24: 5];
+assign i16  = id_inst[25:10];
+assign i26  = {id_inst[ 9: 0], id_inst[25:10]};
+
+decoder_6_64 u_dec0(.in(op_31_26 ), .out(op_31_26_d ));
+decoder_4_16 u_dec1(.in(op_25_22 ), .out(op_25_22_d ));
+decoder_2_4  u_dec2(.in(op_21_20 ), .out(op_21_20_d ));
+decoder_5_32 u_dec3(.in(op_19_15 ), .out(op_19_15_d ));
+
+assign inst_add_w  = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h00];
+assign inst_sub_w  = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h02];
+assign inst_slt    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h04];
+assign inst_sltu   = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h05];
+assign inst_nor    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h08];
+assign inst_and    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h09];
+assign inst_or     = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h0a];
+assign inst_xor    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h0b];
+assign inst_slli_w = op_31_26_d[6'h00] & op_25_22_d[4'h1] & op_21_20_d[2'h0] & op_19_15_d[5'h01];
+assign inst_srli_w = op_31_26_d[6'h00] & op_25_22_d[4'h1] & op_21_20_d[2'h0] & op_19_15_d[5'h09];
+assign inst_srai_w = op_31_26_d[6'h00] & op_25_22_d[4'h1] & op_21_20_d[2'h0] & op_19_15_d[5'h11];
+assign inst_addi_w = op_31_26_d[6'h00] & op_25_22_d[4'ha];
+assign inst_ld_w   = op_31_26_d[6'h0a] & op_25_22_d[4'h2];
+assign inst_st_w   = op_31_26_d[6'h0a] & op_25_22_d[4'h6];
+assign inst_jirl   = op_31_26_d[6'h13];
+assign inst_b      = op_31_26_d[6'h14];
+assign inst_bl     = op_31_26_d[6'h15];
+assign inst_beq    = op_31_26_d[6'h16];
+assign inst_bne    = op_31_26_d[6'h17];
+assign inst_lu12i_w= op_31_26_d[6'h05] & ~id_inst[25];
+
+//exp10新增指令译码（编码依据func/obj/test.s反汇编验证）
+//算术逻辑运算类：op_31_26=0的I型（op_25_22区分）与R型（op_21_20/op_19_15区分）
+assign inst_slti     = op_31_26_d[6'h00] & op_25_22_d[4'h8];
+assign inst_sltui    = op_31_26_d[6'h00] & op_25_22_d[4'h9];
+assign inst_andi     = op_31_26_d[6'h00] & op_25_22_d[4'hd];
+assign inst_ori      = op_31_26_d[6'h00] & op_25_22_d[4'he];
+assign inst_xori     = op_31_26_d[6'h00] & op_25_22_d[4'hf];
+//变量移位：R型，op_21_20=2'h1的算术空间（区别于slli.w族的op_25_22=1、op_21_20=0）
+assign inst_sll_w    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h0e];
+assign inst_srl_w    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h0f];
+assign inst_sra_w    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h10];
+assign inst_pcaddu12i= op_31_26_d[6'h07] & ~id_inst[25];
+//乘除法：mul族op_21_20=2'h1，div族op_21_20=2'h2
+assign inst_mul_w    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h18];
+assign inst_mulh_w   = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h19];
+assign inst_mulh_wu  = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h1] & op_19_15_d[5'h1a];
+assign inst_div_w    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h2] & op_19_15_d[5'h00];
+assign inst_div_wu   = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h2] & op_19_15_d[5'h02];
+assign inst_mod_w    = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h2] & op_19_15_d[5'h01];
+assign inst_mod_wu   = op_31_26_d[6'h00] & op_25_22_d[4'h0] & op_21_20_d[2'h2] & op_19_15_d[5'h03];
+
+assign alu_op[ 0] = inst_add_w | inst_addi_w | inst_ld_w | inst_st_w
+                    | inst_jirl | inst_bl | inst_pcaddu12i;   //pcaddu12i: pc+si20<<12
+assign alu_op[ 1] = inst_sub_w;
+assign alu_op[ 2] = inst_slt  | inst_slti;          //slti复用有符号比较
+assign alu_op[ 3] = inst_sltu | inst_sltui;         //sltui复用无符号比较
+assign alu_op[ 4] = inst_and  | inst_andi;
+assign alu_op[ 5] = inst_nor;
+assign alu_op[ 6] = inst_or   | inst_ori;
+assign alu_op[ 7] = inst_xor  | inst_xori;
+assign alu_op[ 8] = inst_slli_w | inst_sll_w;       //变量移位复用移位器，src2来自rk
+assign alu_op[ 9] = inst_srli_w | inst_srl_w;
+assign alu_op[10] = inst_srai_w | inst_sra_w;
+assign alu_op[11] = inst_lu12i_w;
+
+assign need_ui5   =  inst_slli_w | inst_srli_w | inst_srai_w;
+assign need_si12  =  inst_addi_w | inst_ld_w | inst_st_w
+                   | inst_slti | inst_sltui;        //slti/sltui用si12符号扩展
+assign need_ui12  =  inst_andi | inst_ori | inst_xori;  //ui12零扩展
+assign need_si16  =  inst_jirl | inst_beq | inst_bne;
+assign need_si20  =  inst_lu12i_w | inst_pcaddu12i;
+assign need_si26  =  inst_b | inst_bl;
+assign src2_is_4  =  inst_jirl | inst_bl;
+
+assign imm = src2_is_4 ? 32'h4                      :
+             need_si20 ? {i20[19:0], 12'b0}         :
+             need_ui12 ? {20'b0, i12[11:0]}         :
+/*need_ui5 || need_si12*/{{20{i12[11]}}, i12[11:0]} ;
+
+assign br_offs = need_si26 ? {{ 4{i26[25]}}, i26[25:0], 2'b0} :
+                             {{14{i16[15]}}, i16[15:0], 2'b0} ;
+
+assign jirl_offs = {{14{i16[15]}}, i16[15:0], 2'b0};
+
+assign src_reg_is_rd = inst_beq | inst_bne | inst_st_w;
+
+assign src1_is_pc    = inst_jirl | inst_bl | inst_pcaddu12i;
+
+assign src2_is_imm   = inst_slli_w |
+                       inst_srli_w |
+                       inst_srai_w |
+                       inst_addi_w |
+                       inst_ld_w   |
+                       inst_st_w   |
+                       inst_lu12i_w|
+                       inst_jirl   |
+                       inst_bl     |
+                       //exp10新增：I型算逻指令与pcaddu12i用立即数；
+                       //变量移位、乘除法用寄存器rk，不在此列
+                       inst_slti   |
+                       inst_sltui  |
+                       inst_andi   |
+                       inst_ori    |
+                       inst_xori   |
+                       inst_pcaddu12i;
+
+assign res_from_mem  = inst_ld_w;
+assign dst_is_r1     = inst_bl;
+/* answer
+ * bug：inst_bl需要写回通用寄存器堆
+ */
+assign gr_we         = ~inst_st_w & ~inst_beq & ~inst_bne & ~inst_b;
+assign mem_we        = inst_st_w;
+assign dest          = dst_is_r1 ? 5'd1 : rd;
+
+//exp10新增：乘除法标志（乘除法指令均写回通用寄存器堆，gr_we天然为1）
+assign is_mul       = inst_mul_w | inst_mulh_w | inst_mulh_wu;
+assign is_div       = inst_div_w | inst_div_wu | inst_mod_w | inst_mod_wu;
+assign is_mod       = inst_mod_w | inst_mod_wu;
+assign div_signed   = inst_div_w | inst_mod_w;       //div.w/mod.w有符号
+assign mul_signed   = inst_mulh_w;                   //仅mulh.w需有符号扩展
+assign mul_hi       = inst_mulh_w | inst_mulh_wu;    //取乘积高32位
+
+assign rf_raddr1 = rj;
+assign rf_raddr2 = src_reg_is_rd ? rd :rk;
+regfile u_regfile(
+    .clk    (clk      ),
+    .raddr1 (rf_raddr1),
+    .rdata1 (rf_rdata1),
+    .raddr2 (rf_raddr2),
+    .rdata2 (rf_rdata2),
+    .we     (rf_we    ),
+    .waddr  (rf_waddr ),
+    .wdata  (rf_wdata )
+    );
+
+//rj_value/rkd_value由文件末尾的"数据前递"逻辑驱动：
+//EX/MEM/WB级已产生的结果优先于寄存器堆读出值送入ID级操作数入口
+
+wire rj_eq_rd;  //soc顶层泄漏default_nettype none，须显式声明
+assign rj_eq_rd = (rj_value == rkd_value);
+//阻塞期间源操作数未就绪，分支暂不解析，防止用旧值改写PC
+//除法冻结期间ID操作数的前递源仍在变化（EX级alu_result为除法垃圾值），
+//同样不能解析分支；且防止br_taken_r在冻结期间累积造成解冻后多冲刷一拍
+assign br_taken = (   inst_beq  &&  rj_eq_rd
+                   || inst_bne  && !rj_eq_rd
+                   || inst_jirl
+                   || inst_bl
+                   || inst_b
+                  ) && valid && !stall && !div_busy;
+//分支在ID段解析，此时pc已前进，须用id_pc
+assign br_target = (inst_beq || inst_bne || inst_bl || inst_b) ? (id_pc + br_offs) :
+                                                   /*inst_jirl*/ (rj_value + jirl_offs);
+
+//ID/EX流水寄存器
+reg [31:0] ex_pc;
+reg [31:0] ex_imm;
+reg [31:0] ex_rj_value;
+reg [31:0] ex_rkd_value;
+reg [11:0] ex_alu_op;
+reg        ex_src1_is_pc;
+reg        ex_src2_is_imm;
+reg        ex_res_from_mem;
+reg        ex_gr_we;
+reg        ex_mem_we;
+reg [ 4:0] ex_dest;
+//exp10新增：乘除法标志
+reg        ex_is_mul;       //EX段为乘法（结果在MEM拍从mul_result选出）
+reg        ex_is_div;       //EX段为除法（阻塞至div_complete）
+reg        ex_is_mod;       //除法结果选余数（mod指令）
+reg        ex_div_signed;   //有符号除法
+reg        ex_mul_signed;   //有符号乘法
+reg        ex_mul_hi;       //取乘积高32位
+
+always @(posedge clk) begin
+    if (reset) begin
+        ex_pc <= 32'h1c000000; ex_imm <= 32'h0;
+        ex_rj_value <= 32'h0; ex_rkd_value <= 32'h0;
+        ex_alu_op <= 12'h0;
+        ex_src1_is_pc <= 1'b0; ex_src2_is_imm <= 1'b0;
+        ex_res_from_mem <= 1'b0; ex_gr_we <= 1'b0; ex_mem_we <= 1'b0;
+        ex_dest <= 5'h0;
+        ex_is_mul <= 1'b0; ex_is_div <= 1'b0; ex_is_mod <= 1'b0;
+        ex_div_signed <= 1'b0; ex_mul_signed <= 1'b0; ex_mul_hi <= 1'b0;
+    end
+    else if (div_busy) begin
+        //除法冻结：EX段保持除法指令（含操作数），不能被气泡覆盖
+        ex_pc <= ex_pc; ex_imm <= ex_imm;
+        ex_rj_value <= ex_rj_value; ex_rkd_value <= ex_rkd_value;
+        ex_alu_op <= ex_alu_op;
+        ex_src1_is_pc <= ex_src1_is_pc; ex_src2_is_imm <= ex_src2_is_imm;
+        ex_res_from_mem <= ex_res_from_mem; ex_gr_we <= ex_gr_we; ex_mem_we <= ex_mem_we;
+        ex_dest <= ex_dest;
+        ex_is_mul <= ex_is_mul; ex_is_div <= ex_is_div; ex_is_mod <= ex_is_mod;
+        ex_div_signed <= ex_div_signed; ex_mul_signed <= ex_mul_signed; ex_mul_hi <= ex_mul_hi;
+    end
+    else if (stall) begin
+        //阻塞：向EX段插入一拍气泡
+        ex_pc <= 32'h1c000000; ex_imm <= 32'h0;
+        ex_rj_value <= 32'h0; ex_rkd_value <= 32'h0;
+        ex_alu_op <= 12'h0;
+        ex_src1_is_pc <= 1'b0; ex_src2_is_imm <= 1'b0;
+        ex_res_from_mem <= 1'b0; ex_gr_we <= 1'b0; ex_mem_we <= 1'b0;
+        ex_dest <= 5'h0;
+        ex_is_mul <= 1'b0; ex_is_div <= 1'b0; ex_is_mod <= 1'b0;
+        ex_div_signed <= 1'b0; ex_mul_signed <= 1'b0; ex_mul_hi <= 1'b0;
+    end
+    else begin
+        ex_pc           <= id_pc;
+        ex_imm          <= imm;
+        ex_rj_value     <= rj_value;
+        ex_rkd_value    <= rkd_value;
+        ex_alu_op       <= alu_op;
+        ex_src1_is_pc   <= src1_is_pc;
+        ex_src2_is_imm  <= src2_is_imm;
+        ex_res_from_mem <= res_from_mem;
+        ex_gr_we        <= gr_we;
+        ex_mem_we       <= mem_we;
+        ex_dest         <= dest;
+        ex_is_mul       <= is_mul;
+        ex_is_div       <= is_div;
+        ex_is_mod       <= is_mod;
+        ex_div_signed   <= div_signed;
+        ex_mul_signed   <= mul_signed;
+        ex_mul_hi       <= mul_hi;
+    end
+end
+
+assign alu_src1 = ex_src1_is_pc  ? ex_pc : ex_rj_value;
+assign alu_src2 = ex_src2_is_imm ? ex_imm : ex_rkd_value;
+
+/* answer
+ * bug：alu_src1连接错误
+ */
+alu u_alu(
+    .alu_op     (ex_alu_op ),
+    .alu_src1   (alu_src1  ),
+    .alu_src2   (alu_src2  ),
+    .alu_result (alu_result)
+    );
+
+//========== exp10新增：乘法器（书6.2.1.1，两级流水占EX/MEM级） ==========
+//输入取EX级操作数（EX末拍捕获进模块内部寄存器），MEM拍组合输出乘积
+//乘法指令仅占EX一拍（无冻结），模块延迟恰为1拍
+wire signed [63:0] mul_result;
+mul u_mul(
+    .mul_clk    (clk          ),
+    .resetn     (resetn       ),
+    .mul_signed (ex_mul_signed),
+    .x          (ex_rj_value  ),
+    .y          (ex_rkd_value ),
+    .result     (mul_result   )
+    );
+
+//========== exp10新增：除法器（书6.2.1.2，调用Xilinx div_gen IP） ==========
+//div=ex_is_div在除法冻结期间保持为1，complete后流水推进、EX换新指令
+wire [31:0] div_s;         //商
+wire [31:0] div_r;         //余数
+wire        div_complete;  //除法完成（单拍）
+div u_div(
+    .div_clk    (clk          ),
+    .resetn     (resetn       ),
+    .div        (ex_is_div    ),
+    .div_signed (ex_div_signed),
+    .x          (ex_rj_value  ),
+    .y          (ex_rkd_value ),
+    .s          (div_s        ),
+    .r          (div_r        ),
+    .complete   (div_complete )
+    );
+//EX段除法未完成：阻塞取指/ID/EX，MEM/WB段正常流走（EX/MEM插气泡）
+assign div_busy = ex_is_div & ~div_complete;
+
+//EX/MEM流水寄存器
+reg [31:0] m_pc;
+reg [31:0] m_alu_result;
+reg [31:0] m_st_data;
+reg        m_gr_we;
+reg        m_mem_we;
+reg        m_mem_re;
+reg        m_res_from_mem;
+reg [ 4:0] m_dest;
+//exp10新增：乘法结果选择标志
+reg        m_is_mul;    //MEM段为乘法（从mul_result选结果）
+reg        m_mul_hi;    //取乘积高32位
+
+always @(posedge clk) begin
+    if (reset) begin
+        m_pc <= 32'h1c000000; m_alu_result <= 32'h0; m_st_data <= 32'h0;
+        m_gr_we <= 1'b0; m_mem_we <= 1'b0; m_mem_re <= 1'b0; m_res_from_mem <= 1'b0;
+        m_dest <= 5'h0;
+        m_is_mul <= 1'b0; m_mul_hi <= 1'b0;
+    end
+    else if (div_busy) begin
+        //除法冻结：EX段不放行，向MEM段插气泡（MEM/WB正常流走，
+        //避免MEM段指令冻结导致的data_sram重复访问副作用）
+        m_pc <= 32'h1c000000; m_alu_result <= 32'h0; m_st_data <= 32'h0;
+        m_gr_we <= 1'b0; m_mem_we <= 1'b0; m_mem_re <= 1'b0; m_res_from_mem <= 1'b0;
+        m_dest <= 5'h0;
+        m_is_mul <= 1'b0; m_mul_hi <= 1'b0;
+    end
+    else begin
+        m_pc           <= ex_pc;
+        //除法结果在complete拍就绪（div_busy=0），此处捕获div_s/div_r
+        m_alu_result   <= ex_is_div ? (ex_is_mod ? div_r : div_s) : alu_result;
+        m_st_data      <= ex_rkd_value;
+        m_gr_we        <= ex_gr_we;
+        m_mem_we       <= ex_mem_we;
+        m_mem_re       <= ex_res_from_mem;
+        m_res_from_mem <= ex_res_from_mem;
+        m_dest         <= ex_dest;
+        m_is_mul       <= ex_is_mul;
+        m_mul_hi       <= ex_mul_hi;
+    end
+end
+
+//MEM段：整拍驱动数据总线
+//en仅在访存指令的MEM拍为1，避免误读confreg等有副作用的设备
+assign data_sram_en    = m_mem_re || m_mem_we;
+assign data_sram_we    = {4{m_mem_we}};
+assign data_sram_addr  = m_alu_result;
+assign data_sram_wdata = m_st_data;
+
+//exp10新增：MEM段结果选择
+//乘法结果在MEM拍从mul模块组合输出（模块内部寄存EX末拍已捕获操作数）
+//除法结果已在EX/MEM捕获进m_alu_result，此处自然选出
+wire [31:0] m_final;
+assign m_final = m_is_mul ? (m_mul_hi ? mul_result[63:32] : mul_result[31:0])
+                          : m_alu_result;
+
+//MEM/WB流水寄存器
+reg [31:0] w_pc;
+reg [31:0] w_alu_result;
+reg        w_gr_we;
+reg        w_res_from_mem;
+reg [ 4:0] w_dest;
+
+always @(posedge clk) begin
+    if (reset) begin
+        w_pc <= 32'h1c000000; w_alu_result <= 32'h0;
+        w_gr_we <= 1'b0; w_res_from_mem <= 1'b0;
+        w_dest <= 5'h0;
+    end
+    else begin
+        w_pc           <= m_pc;
+        w_alu_result   <= m_final;   //exp10：含乘法结果选择（除法结果已在m_alu_result）
+        w_gr_we        <= m_gr_we;
+        w_res_from_mem <= m_res_from_mem;
+        w_dest         <= m_dest;
+    end
+end
+
+//========== 数据前递（exp9，exp10扩展乘除法） ==========
+//将EX、MEM、WB级已产生的结果前递到ID级操作数入口
+//优先级选择：EX(最新) > MEM > WB > 寄存器堆
+//EX段仅普通ALU指令结果当拍就绪：乘法结果MEM拍才出（mul_result），
+//除法结果complete拍才出，EX段均不能前递（ex_fwd排除ex_is_mul/ex_is_div），
+//改由hazard阻塞1拍后从MEM段前递（MEM段乘法用m_final，除法结果已在m_alu_result）；
+//MEM段仅非load指令结果已就绪(~res_from_mem)；
+//WB段load数据本拍已从BRAM返回，ALU与load结果均可前递
+//距离≥4的RAW由寄存器堆天然满足（WB末写回，下一拍即可读出新值）
+wire ex_fwd1 = ex_gr_we & ~ex_res_from_mem & ~ex_is_mul & ~ex_is_div & (ex_dest == rj)        & (rj != 5'd0);
+wire m_fwd1  = m_gr_we  & ~m_res_from_mem  & (m_dest  == rj)        & (rj != 5'd0);
+wire w_fwd1  = w_gr_we                    & (w_dest  == rj)        & (rj != 5'd0);
+wire ex_fwd2 = ex_gr_we & ~ex_res_from_mem & ~ex_is_mul & ~ex_is_div & (ex_dest == rf_raddr2) & (rf_raddr2 != 5'd0);
+wire m_fwd2  = m_gr_we  & ~m_res_from_mem  & (m_dest  == rf_raddr2) & (rf_raddr2 != 5'd0);
+wire w_fwd2  = w_gr_we                    & (w_dest  == rf_raddr2) & (rf_raddr2 != 5'd0);
+
+assign rj_value  = ex_fwd1 ? alu_result   :
+                   m_fwd1  ? m_final      :
+                   w_fwd1  ? final_result : rf_rdata1;
+
+assign rkd_value = ex_fwd2 ? alu_result   :
+                   m_fwd2  ? m_final      :
+                   w_fwd2  ? final_result : rf_rdata2;
+
+//load-use/乘除法RAW数据冒险：均需阻塞1拍后从MEM段前递
+//  load：数据WB拍才返回，EX/MEM拍无法前递
+//  乘法：结果MEM拍（mul_result组合）才就绪，EX拍不能前递
+//  除法：结果complete拍才就绪；解冻拍(complete=1, div_busy=0)若ID为RAW后继，
+//        ex_fwd仍给不出div结果（alu_result为垃圾值），必须再阻塞1拍，
+//        之后div进MEM由m_fwd前递
+//EX段已有更新的可前递结果(ex_fwd)时，MEM段旧load不再造成阻塞
+//按实际使用门控：uses_rj = ~(lu12i|b|bl|pcaddu12i)，
+//uses_rkd = src_reg_is_rd | R型三操作数指令（含变量移位与乘除法）
+wire id_uses_rj  = ~inst_lu12i_w & ~inst_b & ~inst_bl & ~inst_pcaddu12i;
+wire id_uses_rkd = src_reg_is_rd | inst_add_w | inst_sub_w
+                 | inst_slt | inst_sltu | inst_nor | inst_and
+                 | inst_or  | inst_xor
+                 | inst_sll_w | inst_srl_w | inst_sra_w
+                 | inst_mul_w | inst_mulh_w | inst_mulh_wu
+                 | inst_div_w | inst_div_wu | inst_mod_w | inst_mod_wu;
+wire id_src1_hazard = id_uses_rj  & (rj != 5'd0) &
+                      ( (ex_gr_we & (ex_res_from_mem | ex_is_mul | ex_is_div) & (ex_dest == rj))
+                      | (~ex_fwd1 & m_gr_we & m_res_from_mem & (m_dest == rj)) );
+wire id_src2_hazard = id_uses_rkd & (rf_raddr2 != 5'd0) &
+                      ( (ex_gr_we & (ex_res_from_mem | ex_is_mul | ex_is_div) & (ex_dest == rf_raddr2))
+                      | (~ex_fwd2 & m_gr_we & m_res_from_mem & (m_dest == rf_raddr2)) );
+assign stall = id_src1_hazard | id_src2_hazard;
+
+//WB段：load数据本拍已从BRAM返回，组合选出后拍末写回
+assign mem_result   = data_sram_rdata;
+assign final_result = w_res_from_mem ? mem_result : w_alu_result;
+
+assign rf_we    = w_gr_we && (w_dest != 5'd0);
+assign rf_waddr = w_dest;
+assign rf_wdata = final_result;
+
+// debug info generate
+/* answer
+ * bug：debug_wb_rf_we拼写错误
+ */
+assign debug_wb_pc       = w_pc;
+assign debug_wb_rf_we    = {4{rf_we}};
+assign debug_wb_rf_wnum  = w_dest;
+assign debug_wb_rf_wdata = final_result;
+
+endmodule

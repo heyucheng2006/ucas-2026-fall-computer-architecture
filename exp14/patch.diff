@@ -1,0 +1,475 @@
+diff --git a/prj5/exp14/myCPU/decoder.v b/prj5/exp14/myCPU/decoder.v
+new file mode 100644
+index 0000000..d01e9b0
+--- /dev/null
++++ b/prj5/exp14/myCPU/decoder.v
+@@ -0,0 +1,25 @@
++module id_exception_decoder(
++    input  wire [63:0] decoded_inst,
++    input  wire [31:0] id_pc,
++    input  wire        id_valid,
++    input  wire        has_int,
++    input  wire        inst_syscall,
++    input  wire        inst_break,
++    output wire        inst_known,
++    output wire        id_adef,
++    output wire        id_exception,
++    output wire [ 5:0] id_ecode
++);
++
++assign inst_known  = |decoded_inst;
++assign id_adef     = |id_pc[1:0];
++assign id_exception = id_valid
++                    && (has_int || id_adef || inst_syscall
++                                  || inst_break || !inst_known);
++assign id_ecode = has_int      ? 6'h00 :
++                  id_adef       ? 6'h08 :
++                  inst_syscall  ? 6'h0b :
++                  inst_break    ? 6'h0c :
++                                  6'h0d;
++
++endmodule
+diff --git a/prj4/exp13/myCPU/mycpu_top.v b/prj5/exp14/myCPU/mycpu_top.v
+index b1b35fe..a0b42b0 100644
+--- a/prj4/exp13/myCPU/mycpu_top.v
++++ b/prj5/exp14/myCPU/mycpu_top.v
+@@ -2,17 +2,25 @@ module mycpu_top(
+     input  wire        clk,
+     input  wire        resetn,
+     input  wire [7:0]  hw_int, //八路硬件中断输入，高电平有效
+-    // inst sram interface
+-    output wire        inst_sram_en,
+-    output wire [3:0]  inst_sram_we,
++    // inst SRAM-like interface
++    output wire        inst_sram_req,
++    output wire        inst_sram_wr,
++    output wire [1:0]  inst_sram_size,
++    output wire [3:0]  inst_sram_wstrb,
+     output wire [31:0] inst_sram_addr,
+     output wire [31:0] inst_sram_wdata,
++    input  wire        inst_sram_addr_ok,
++    input  wire        inst_sram_data_ok,
+     input  wire [31:0] inst_sram_rdata,
+-    // data sram interface
+-    output wire        data_sram_en,
+-    output wire [3:0]  data_sram_we,
++    // data SRAM-like interface
++    output wire        data_sram_req,
++    output wire        data_sram_wr,
++    output wire [1:0]  data_sram_size,
++    output wire [3:0]  data_sram_wstrb,
+     output wire [31:0] data_sram_addr,
+     output wire [31:0] data_sram_wdata,
++    input  wire        data_sram_addr_ok,
++    input  wire        data_sram_data_ok,
+     input  wire [31:0] data_sram_rdata,
+     // trace debug interface
+     output wire [31:0] debug_wb_pc,
+@@ -39,9 +47,8 @@ wire        br_taken;
+ wire [31:0] br_target;
+ wire        stall;
+ wire        div_busy;   //exp10：EX段除法未完成（EX段阻塞，MEM/WB正常流走）
+-reg         br_taken_r;
++wire        mem_busy;   //exp14：MEM段等待类SRAM数据响应
+ reg  [31:0] pc;
+-reg  [31:0] if_pc_r;
+ reg  [31:0] id_pc;
+ reg  [31:0] id_inst;
+ 
+@@ -190,22 +197,35 @@ assign inst_csrxchg = inst_csr && rj != 0 && rj != 1;
+ assign inst_syscall = id_inst[31:15] == 17'h56;
+ assign inst_ertn = id_inst == 32'h06483800;
+ reg id_valid, ex_valid, m_valid, w_valid;
+-//用于判断INE
+-wire inst_known = inst_add_w | inst_sub_w | inst_slt | inst_sltu | inst_nor
+- | inst_and | inst_or | inst_xor | inst_slli_w | inst_srli_w | inst_srai_w
+- | inst_addi_w | inst_ld_w | inst_st_w | inst_jirl | inst_b | inst_bl
+- | inst_beq | inst_bne | inst_lu12i_w | inst_slti | inst_sltui | inst_andi
+- | inst_ori | inst_xori | inst_sll_w | inst_srl_w | inst_sra_w | inst_pcaddu12i
+- | inst_mul_w | inst_mulh_w | inst_mulh_wu | inst_div_w | inst_div_wu
+- | inst_mod_w | inst_mod_wu | inst_blt | inst_bge | inst_bltu | inst_bgeu
+- | inst_ld_b | inst_ld_h | inst_ld_bu | inst_ld_hu | inst_st_b | inst_st_h
+- | inst_csr | inst_syscall | inst_break | inst_ertn
+- | inst_rdcntid | inst_rdcntvl | inst_rdcntvh;
+-wire id_adef = |id_pc[1:0];
+-wire id_exception = id_valid && (has_int || id_adef || inst_syscall || inst_break || !inst_known);
+-//ID段异常编码
+-wire [5:0] id_ecode = has_int ? 6'h00 : id_adef ? 6'h08 :
+-                     inst_syscall ? 6'h0b : inst_break ? 6'h0c : 6'h0d;
++// ID段异常判断集中在译码器模块中，顶层仅连接译码结果和异常流水信息。
++wire [63:0] id_decoded_inst = {
++    inst_add_w, inst_sub_w, inst_slt, inst_sltu, inst_nor,
++    inst_and, inst_or, inst_xor, inst_slli_w, inst_srli_w, inst_srai_w,
++    inst_addi_w, inst_ld_w, inst_st_w, inst_jirl, inst_b, inst_bl,
++    inst_beq, inst_bne, inst_lu12i_w, inst_slti, inst_sltui, inst_andi,
++    inst_ori, inst_xori, inst_sll_w, inst_srl_w, inst_sra_w, inst_pcaddu12i,
++    inst_mul_w, inst_mulh_w, inst_mulh_wu, inst_div_w, inst_div_wu,
++    inst_mod_w, inst_mod_wu, inst_blt, inst_bge, inst_bltu, inst_bgeu,
++    inst_ld_b, inst_ld_h, inst_ld_bu, inst_ld_hu, inst_st_b, inst_st_h,
++    inst_csr, inst_syscall, inst_break, inst_ertn,
++    inst_rdcntid, inst_rdcntvl, inst_rdcntvh
++};
++wire inst_known;
++wire id_adef;
++wire id_exception;
++wire [5:0] id_ecode;
++id_exception_decoder u_id_exception_decoder(
++    .decoded_inst (id_decoded_inst),
++    .id_pc        (id_pc),
++    .id_valid     (id_valid),
++    .has_int      (has_int),
++    .inst_syscall (inst_syscall),
++    .inst_break   (inst_break),
++    .inst_known   (inst_known),
++    .id_adef      (id_adef),
++    .id_exception (id_exception),
++    .id_ecode     (id_ecode)
++);
+ reg ex_exception, m_exception, w_exception;
+ reg [5:0] ex_ecode, m_ecode, w_ecode;
+ reg [31:0] m_badv, w_badv;
+@@ -236,13 +256,13 @@ csr u_csr(
+ );
+ //异常和CSR信息随流水线传递，气泡由valid标记
+ always @(posedge clk) begin
+-    if (reset || !valid || pipeline_flush || br_taken_r) id_valid <= 0;
+-    else if (!(stall || div_busy)) id_valid <= !br_taken;
+     if (reset || pipeline_flush) begin
+         ex_valid <= 0; ex_exception <= 0; ex_ecode <= 0;
+         ex_csr <= 0; ex_csr_we <= 0; ex_ertn <= 0;
+         ex_csr_num <= 0; ex_csr_mask <= 0; ex_csr_value <= 0;
+         ex_rdcntvl <= 0; ex_rdcntvh <= 0;
++    end else if (mem_busy) begin
++        // Older memory transaction owns the pipeline; retain the younger EX entry.
+     end else if (!div_busy) begin
+         ex_valid <= id_valid && !stall;
+         ex_exception <= !stall && id_exception;
+@@ -256,7 +276,13 @@ always @(posedge clk) begin
+         ex_rdcntvl <= !stall && inst_rdcntvl;
+         ex_rdcntvh <= !stall && inst_rdcntvh;
+     end
+-    if (reset || pipeline_flush || div_busy) begin
++    if (reset || pipeline_flush) begin
++        m_valid <= 0; m_exception <= 0; m_ecode <= 0; m_badv <= 0;
++        m_csr <= 0; m_csr_we <= 0; m_ertn <= 0;
++        m_csr_num <= 0; m_csr_mask <= 0; m_csr_value <= 0;
++    end else if (mem_busy) begin
++        // Keep the outstanding memory instruction and its exception metadata.
++    end else if (div_busy) begin
+         m_valid <= 0; m_exception <= 0; m_ecode <= 0; m_badv <= 0;
+         m_csr <= 0; m_csr_we <= 0; m_ertn <= 0;
+         m_csr_num <= 0; m_csr_mask <= 0; m_csr_value <= 0;
+@@ -271,6 +297,11 @@ always @(posedge clk) begin
+         w_valid <= 0; w_exception <= 0; w_ecode <= 0; w_badv <= 0;
+         w_csr <= 0; w_csr_we <= 0; w_ertn <= 0;
+         w_csr_num <= 0; w_csr_mask <= 0; w_csr_value <= 0;
++    end else if (mem_busy) begin
++        // The previous WB entry commits once; insert bubbles while MEM waits.
++        w_valid <= 0; w_exception <= 0; w_ecode <= 0; w_badv <= 0;
++        w_csr <= 0; w_csr_we <= 0; w_ertn <= 0;
++        w_csr_num <= 0; w_csr_mask <= 0; w_csr_value <= 0;
+     end else begin
+         w_valid <= m_valid; w_exception <= m_exception;
+         w_ecode <= m_ecode; w_badv <= m_badv;
+@@ -279,82 +310,93 @@ always @(posedge clk) begin
+     end
+ end
+ 
+-assign seq_pc       = pc + 3'h4;
+-assign nextpc       = br_taken ? br_target : seq_pc;
++//========== exp14：类SRAM取指前端 ==========
++// 保守地只允许一个未完成取指事务。返回的指令先进入单项缓存，再送入ID级；
++// 因而ID阻塞时不会丢失仅维持一拍的data_ok/rdata。
++reg         if_waiting;
++reg  [31:0] if_waiting_pc;
++reg         if_discard;
++reg         if_buffer_valid;
++reg  [31:0] if_buffer_pc;
++reg  [31:0] if_buffer_inst;
++
++wire id_ready_go = !stall && !div_busy && !mem_busy;
++wire id_allowin  = !id_valid || id_ready_go;
++wire fetch_idle  = !if_waiting && !if_buffer_valid;
++wire [31:0] fetch_addr = br_taken ? br_target : pc;
++
++assign seq_pc           = pc + 32'd4;
++assign nextpc           = br_taken ? br_target : seq_pc;
++assign inst_sram_req    = valid && fetch_idle && id_allowin
++                        && !pipeline_flush && !reset;
++assign inst_sram_wr     = 1'b0;
++assign inst_sram_size   = 2'b10;
++assign inst_sram_wstrb  = 4'b0000;
++assign inst_sram_addr   = fetch_addr;
++assign inst_sram_wdata  = 32'b0;
+ 
+ always @(posedge clk) begin
+     if (reset) begin
+-        pc <= 32'h1c000000;     //复位向量，流水线下不能沿用0x1bfffffc的trick
+-    end
+-    else if (pipeline_flush) begin
+-        //exp12：异常/返回重定向优先于stall和div_busy，不能被年轻指令的阻塞拖住
+-        pc <= flush_target;
+-    end
+-    else if (stall || div_busy) begin
+-        pc <= pc;               //阻塞/除法冻结：冻结取指PC
+-    end
+-    else begin
+-        pc <= nextpc;
+-    end
+-end
+-
+-assign inst_sram_en    = 1'b1;
+-assign inst_sram_we    = 4'b0;
+-//阻塞期间pc冻结，BRAM同步读会重复读冻结地址，rdata将越过后一条指令
+-//改读if_pc_r，使rdata稳定保持等待进入ID的那条指令
+-assign inst_sram_addr  = (stall || div_busy) ? if_pc_r : pc;
+-assign inst_sram_wdata = 32'b0;
+-
+-//指令RAM为同步读，id_inst滞后pc两拍
+-//if_pc_r使id_pc同样滞后pc两拍，与id_inst对齐
+-//reset||!valid多冲刷一拍，清掉复位期间BRAM的脏读
+-always @(posedge clk) begin
+-    if (reset) begin
+-        if_pc_r <= 32'h1c000000;
+-    end
+-    else if (pipeline_flush) begin
+-        //exp12：同步改写取指PC缓存，后续新路径指令与返回的RAM数据保持对齐
+-        if_pc_r <= flush_target;
+-    end
+-    else if (stall || div_busy) begin
+-        if_pc_r <= if_pc_r;     //阻塞/除法冻结：与pc同步冻结
+-    end
+-    else begin
+-        if_pc_r <= pc;
+-    end
+-end
+-
+-always @(posedge clk) begin
+-    if (reset || !valid || pipeline_flush) begin
+-        //exp12：WB响应异常/返回时清除ID段年轻指令，禁止它继续进入执行段
+-        id_pc   <= 32'h1c000000;
+-        id_inst <= 32'h0;   //由id_valid=0标记气泡，全0实际编码属于INE
+-    end
+-    else if (br_taken_r) begin
+-        //exp12：冲刷下一拍仍可能返回的旧路径RAM数据，优先级高于年轻指令阻塞
+-        id_pc <= 32'h1c000000; id_inst <= 0;
+-    end
+-    else if (stall || div_busy) begin
+-        id_pc   <= id_pc;   //阻塞/除法冻结：ID段指令原地等待
+-        id_inst <= id_inst;
+-    end
+-    else if (br_taken || br_taken_r) begin
+-        //取消：IF为两级流水，跳转后连冲两拍错误路径指令
+-        id_pc   <= 32'h1c000000;
+-        id_inst <= 32'h0;
+-    end
+-    else begin
+-        id_pc   <= if_pc_r;
+-        id_inst <= inst_sram_rdata;
++        pc              <= 32'h1c000000;
++        if_waiting      <= 1'b0;
++        if_waiting_pc   <= 32'h1c000000;
++        if_discard      <= 1'b0;
++        if_buffer_valid <= 1'b0;
++        if_buffer_pc    <= 32'h1c000000;
++        if_buffer_inst  <= 32'b0;
++    end else begin
++        // A redirect invalidates every younger buffered instruction.  An
++        // already accepted request cannot be withdrawn, so discard its reply.
++        if (pipeline_flush) begin
++            pc              <= flush_target;
++            if_buffer_valid <= 1'b0;
++            if (if_waiting && !inst_sram_data_ok)
++                if_discard <= 1'b1;
++        end else if (br_taken) begin
++            // With the one-request policy there is no older outstanding fetch
++            // when a branch in ID is resolved; issue/latch the target directly.
++            pc <= (inst_sram_req && inst_sram_addr_ok)
++                ? br_target + 32'd4 : br_target;
++            if_buffer_valid <= 1'b0;
++        end else if (inst_sram_req && inst_sram_addr_ok) begin
++            pc <= fetch_addr + 32'd4;
++        end
++
++        if (inst_sram_req && inst_sram_addr_ok) begin
++            if_waiting    <= 1'b1;
++            if_waiting_pc <= fetch_addr;
++        end
++
++        if (if_waiting && inst_sram_data_ok) begin
++            if_waiting <= 1'b0;
++            if_discard <= 1'b0;
++            if (!if_discard && !pipeline_flush) begin
++                if_buffer_valid <= 1'b1;
++                if_buffer_pc    <= if_waiting_pc;
++                if_buffer_inst  <= inst_sram_rdata;
++            end
++        end
++
++        if (id_ready_go && if_buffer_valid && !pipeline_flush) begin
++            if_buffer_valid <= 1'b0;
++        end
+     end
+ end
+ 
+ always @(posedge clk) begin
+-    if (reset) begin
+-        br_taken_r <= 1'b0;
+-    end
+-    else begin
+-        br_taken_r <= br_taken || pipeline_flush;    //exp12：分支和异常/返回均需第二拍冲刷
++    if (reset || pipeline_flush) begin
++        id_valid <= 1'b0;
++        id_pc    <= 32'h1c000000;
++        id_inst  <= 32'b0;
++    end else if (id_ready_go) begin
++        id_valid <= if_buffer_valid;
++        if (if_buffer_valid) begin
++            id_pc   <= if_buffer_pc;
++            id_inst <= if_buffer_inst;
++        end else begin
++            id_pc   <= 32'h1c000000;
++            id_inst <= 32'b0;
++        end
+     end
+ end
+ 
+@@ -577,7 +619,8 @@ assign br_taken = (   inst_beq  &&  rj_eq_rd
+                    || inst_jirl
+                    || inst_bl
+                    || inst_b
+-                  ) && id_valid && !id_exception && !stall && !div_busy && !pipeline_flush;
++                  ) && id_valid && !id_exception && !stall && !div_busy
++                    && !mem_busy && !pipeline_flush;
+ //分支在ID段解析，此时pc已前进，须用id_pc
+ //exp11：新转移指令与beq族同样为PC相对偏移（br_offs由need_si26/need_si16选出）
+ assign br_target = (inst_beq || inst_bne || inst_bl || inst_b
+@@ -616,6 +659,9 @@ always @(posedge clk) begin
+         ex_div_signed <= 1'b0; ex_mul_signed <= 1'b0; ex_mul_hi <= 1'b0;
+         ex_mem_size <= 2'b00; ex_mem_sign <= 1'b0;
+     end
++    else if (mem_busy) begin
++        // Older MEM request is still outstanding; retain the younger EX entry.
++    end
+     else if (div_busy) begin
+         //除法冻结：EX段保持除法指令（含操作数），不能被气泡覆盖
+         ex_pc <= ex_pc; ex_imm <= ex_imm;
+@@ -700,7 +746,7 @@ div u_div(
+     .div_clk    (clk          ),
+     .resetn     (resetn),
+     .cancel     (pipeline_flush),
+-    .div        (ex_is_div && !ex_fault && !m_exception && !m_ertn && !pipeline_flush),
++    .div        (ex_is_div && !mem_busy && !ex_fault && !m_exception && !m_ertn && !pipeline_flush),
+     .div_signed (ex_div_signed),
+     .x          (ex_rj_value  ),
+     .y          (ex_rkd_value ),
+@@ -732,6 +778,9 @@ always @(posedge clk) begin
+         m_dest <= 5'h0;
+         m_mem_size <= 2'b00; m_mem_sign <= 1'b0;
+     end
++    else if (mem_busy) begin
++        // Hold the memory operation until its data response arrives.
++    end
+     else if (div_busy) begin
+         //除法冻结：EX段不放行，向MEM段插气泡（MEM/WB正常流走，
+         //避免MEM段指令冻结导致的data_sram重复访问副作用）
+@@ -755,8 +804,7 @@ always @(posedge clk) begin
+     end
+ end
+ 
+-//MEM段：整拍驱动数据总线
+-//en仅在访存指令的MEM拍为1，避免误读confreg等有副作用的设备
++//MEM段：类SRAM请求与响应握手
+ //exp11：store按访存位宽与地址低2位生成字节写使能（st.w恒1111），
+ //写数据采用复制法（书6.4.2：{4{byte}}/{2{half}}），逻辑更少时序更好
+ wire [3:0] st_we_mask;
+@@ -764,15 +812,29 @@ assign st_we_mask = (m_mem_size == 2'b01) ? (4'b0001 << m_alu_result[1:0]) :   /
+                     (m_mem_size == 2'b10) ? (m_alu_result[1] ? 4'b1100        //st.h
+                                                              : 4'b0011)
+                                           : 4'b1111;                           //st.w
+-//exp12：本CPU在MEM段发出访存请求，WB异常/返回当拍的MEM指令比它年轻
+-//必须当拍门控en和we，不能只等时钟沿清流水寄存器，否则store会先修改内存
+-assign data_sram_en    = (m_mem_re || m_mem_we) && !pipeline_flush;
+-assign data_sram_we    = (m_mem_we && !pipeline_flush) ? st_we_mask : 4'b0000;
++wire m_mem_access = m_valid && (m_mem_re || m_mem_we);
++reg  data_req_sent;
++
++// 所有load/store都等待data_ok；这样下一条load不会误收上一条store的响应。
++assign mem_busy        = m_mem_access && !data_sram_data_ok;
++assign data_sram_req   = m_mem_access && !data_req_sent && !pipeline_flush;
++assign data_sram_wr    = m_mem_we;
++assign data_sram_size  = (m_mem_size == 2'b01) ? 2'b00 :  // byte
++                         (m_mem_size == 2'b10) ? 2'b01 :  // half
++                                                2'b10;   // word
++assign data_sram_wstrb = (m_mem_we && !pipeline_flush) ? st_we_mask : 4'b0000;
+ assign data_sram_addr  = m_alu_result;
+ assign data_sram_wdata = (m_mem_size == 2'b01) ? {4{m_st_data[ 7:0]}} :
+                          (m_mem_size == 2'b10) ? {2{m_st_data[15:0]}} :
+                                                  m_st_data;
+ 
++always @(posedge clk) begin
++    if (reset || pipeline_flush || !m_mem_access || data_sram_data_ok)
++        data_req_sent <= 1'b0;
++    else if (data_sram_req && data_sram_addr_ok)
++        data_req_sent <= 1'b1;
++end
++
+ //ALU、乘法、除法结果均已在EX/MEM捕获进m_alu_result
+ wire [31:0] m_final;
+ assign m_final = m_alu_result;
+@@ -787,6 +849,7 @@ reg [ 4:0] w_dest;
+ reg [1:0]  w_mem_size;
+ reg        w_mem_sign;
+ reg [1:0]  w_addr_low;
++reg [31:0] w_mem_rdata;
+ 
+ always @(posedge clk) begin
+     if (reset || pipeline_flush) begin
+@@ -794,6 +857,15 @@ always @(posedge clk) begin
+         w_gr_we <= 1'b0; w_res_from_mem <= 1'b0;
+         w_dest <= 5'h0;
+         w_mem_size <= 2'b00; w_mem_sign <= 1'b0; w_addr_low <= 2'b00;
++        w_mem_rdata <= 32'b0;
++    end
++    else if (mem_busy) begin
++        // Commit the old WB entry once, then keep WB as a bubble while MEM waits.
++        w_pc <= 32'h1c000000; w_alu_result <= 32'h0;
++        w_gr_we <= 1'b0; w_res_from_mem <= 1'b0;
++        w_dest <= 5'h0;
++        w_mem_size <= 2'b00; w_mem_sign <= 1'b0; w_addr_low <= 2'b00;
++        w_mem_rdata <= 32'b0;
+     end
+     else begin
+         w_pc           <= m_pc;
+@@ -804,6 +876,7 @@ always @(posedge clk) begin
+         w_mem_size     <= m_mem_size;
+         w_mem_sign     <= m_mem_sign;
+         w_addr_low     <= m_alu_result[1:0];
++        w_mem_rdata    <= data_sram_rdata;
+     end
+ end
+ 
+@@ -866,17 +939,17 @@ assign stall = id_valid && (id_src1_hazard | id_src2_hazard | csr_int_hazard);
+ //扩展结果作用于final_result，写回与w_fwd前递自动获得正确的扩展值
+ wire [7:0]  ld_byte;
+ wire [15:0] ld_half;
+-assign ld_byte = (w_addr_low == 2'd0) ? data_sram_rdata[ 7: 0] :
+-                 (w_addr_low == 2'd1) ? data_sram_rdata[15: 8] :
+-                 (w_addr_low == 2'd2) ? data_sram_rdata[23:16] :
+-                                        data_sram_rdata[31:24];
+-assign ld_half = w_addr_low[1] ? data_sram_rdata[31:16] : data_sram_rdata[15:0];
++assign ld_byte = (w_addr_low == 2'd0) ? w_mem_rdata[ 7: 0] :
++                 (w_addr_low == 2'd1) ? w_mem_rdata[15: 8] :
++                 (w_addr_low == 2'd2) ? w_mem_rdata[23:16] :
++                                        w_mem_rdata[31:24];
++assign ld_half = w_addr_low[1] ? w_mem_rdata[31:16] : w_mem_rdata[15:0];
+ wire [31:0] ld_data;
+ assign ld_data = (w_mem_size == 2'b01) ? (w_mem_sign ? {{24{ld_byte[ 7]}}, ld_byte  }
+                                                           : {24'b0, ld_byte}        ) :
+                  (w_mem_size == 2'b10) ? (w_mem_sign ? {{16{ld_half[15]}}, ld_half}
+                                                           : {16'b0, ld_half}        ) :
+-                                          data_sram_rdata;
++                                          w_mem_rdata;
+ assign mem_result   = ld_data;
+ //exp12：CSR指令选择CSR组合读出的旧值，同时供通用寄存器写回与WB到ID前递
+ //CSR新值在拍末才更新，因此csrwr/csrxchg返回的仍是本条指令更新前的值

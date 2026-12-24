@@ -1,0 +1,258 @@
+diff --git a/myCPU/cpu_core.v b/myCPU/cpu_core.v
+index bab259e..7246f57 100644
+--- a/myCPU/cpu_core.v
++++ b/myCPU/cpu_core.v
+@@ -8,6 +8,8 @@ module cpu_core(
+     output wire [1:0]  inst_sram_size,
+     output wire [3:0]  inst_sram_wstrb,
+     output wire [31:0] inst_sram_addr,
++    output wire [11:0] inst_sram_vaddr_low,
++    output wire [1:0]  inst_sram_mat,
+     output wire [31:0] inst_sram_wdata,
+     input  wire        inst_sram_addr_ok,
+     input  wire        inst_sram_data_ok,
+@@ -458,7 +460,7 @@ mmu u_if_mmu (
+     .is_fetch(1'b1), .is_store(1'b0), .tlb_found(tlb_s0_found),
+     .tlb_ppn(tlb_s0_ppn), .tlb_ps(tlb_s0_ps), .tlb_plv(tlb_s0_plv),
+     .tlb_mat(tlb_s0_mat), .tlb_d(tlb_s0_d), .tlb_v(tlb_s0_v),
+-    .paddr(fetch_paddr), .mat(), .fault(fetch_mmu_fault), .ecode(fetch_mmu_ecode)
++    .paddr(fetch_paddr), .mat(inst_sram_mat), .fault(fetch_mmu_fault), .ecode(fetch_mmu_ecode)
+ );
+ mmu u_data_mmu (
+     .vaddr(alu_result), .crmd(csr_crmd), .dmw0(csr_dmw0), .dmw1(csr_dmw1),
+@@ -472,6 +474,7 @@ assign inst_sram_wr     = 1'b0;
+ assign inst_sram_size   = 2'b10;
+ assign inst_sram_wstrb  = 4'b0000;
+ assign inst_sram_addr   = fetch_paddr;
++assign inst_sram_vaddr_low = fetch_addr[11:0];
+ assign inst_sram_wdata  = 32'b0;
+ 
+ always @(posedge clk) begin
+diff --git a/myCPU/mycpu_top.v b/myCPU/mycpu_top.v
+index 262c1b5..a8cc0d0 100644
+--- a/myCPU/mycpu_top.v
++++ b/myCPU/mycpu_top.v
+@@ -1,5 +1,4 @@
+-//========== exp15：CPU核与AXI桥连接 ==========
+-//核内使用类SRAM接口，经桥接为AXI单拍访问；本实验外部硬件中断接0
++// exp21：取指经 ICache 或非缓存旁路，数据访存保持类 SRAM 接口。
+ module mycpu_top(
+     input  wire        aclk,
+     input  wire        aresetn,
+@@ -51,13 +50,10 @@ module mycpu_top(
+     output wire [31:0] debug_wb_rf_wdata
+ );
+ 
+-//核与桥之间的取指、数据访存握手信号
+ wire        inst_req;
+-wire        inst_wr;
+-wire [1:0]  inst_size;
+-wire [3:0]  inst_wstrb;
+ wire [31:0] inst_addr;
+-wire [31:0] inst_wdata;
++wire [11:0] inst_vaddr_low;
++wire [1:0]  inst_mat;
+ wire        inst_addr_ok;
+ wire        inst_data_ok;
+ wire [31:0] inst_rdata;
+@@ -78,11 +74,13 @@ cpu_core u_cpu_core(
+     .resetn             (aresetn),
+     .hw_int             (8'b0),
+     .inst_sram_req      (inst_req),
+-    .inst_sram_wr       (inst_wr),
+-    .inst_sram_size     (inst_size),
+-    .inst_sram_wstrb    (inst_wstrb),
++    .inst_sram_wr       (),
++    .inst_sram_size     (),
++    .inst_sram_wstrb    (),
+     .inst_sram_addr     (inst_addr),
+-    .inst_sram_wdata    (inst_wdata),
++    .inst_sram_vaddr_low(inst_vaddr_low),
++    .inst_sram_mat      (inst_mat),
++    .inst_sram_wdata    (),
+     .inst_sram_addr_ok  (inst_addr_ok),
+     .inst_sram_data_ok  (inst_data_ok),
+     .inst_sram_rdata    (inst_rdata),
+@@ -101,19 +99,51 @@ cpu_core u_cpu_core(
+     .debug_wb_rf_wdata  (debug_wb_rf_wdata)
+ );
+ 
+-//类SRAM请求仲裁与AXI五通道握手
++// MAT=01 is coherent cached. Other types go through a single-word bypass.
++wire inst_cached = (inst_mat == 2'b01);
++wire cache_addr_ok, cache_data_ok;
++wire [31:0] cache_rdata;
++wire cache_rd_req;
++wire [2:0] cache_rd_type;
++wire [31:0] cache_rd_addr;
++wire inst_bus_rdy, inst_ret_valid, inst_ret_last;
++wire [31:0] inst_ret_data;
++wire inst_bus_req = cache_rd_req || (inst_req && !inst_cached);
++reg inst_bus_cached;
++
++always @(posedge aclk) begin
++    if (!aresetn)
++        inst_bus_cached <= 1'b0;
++    else if (inst_bus_req && inst_bus_rdy)
++        inst_bus_cached <= cache_rd_req;
++end
++
++wire bypass_data_ok = inst_ret_valid && inst_ret_last && !inst_bus_cached;
++assign inst_addr_ok = inst_cached ? cache_addr_ok : (inst_bus_rdy && !cache_rd_req);
++assign inst_data_ok = cache_data_ok || bypass_data_ok;
++assign inst_rdata = cache_data_ok ? cache_rdata : inst_ret_data;
++
++cache u_icache (
++    .clk(aclk), .resetn(aresetn), .valid(inst_req && inst_cached), .op(1'b0),
++    .index(inst_vaddr_low[11:4]), .tag(inst_addr[31:12]), .offset(inst_vaddr_low[3:0]),
++    .wstrb(4'b0), .wdata(32'b0),
++    .addr_ok(cache_addr_ok), .data_ok(cache_data_ok), .rdata(cache_rdata),
++    .rd_req(cache_rd_req), .rd_type(cache_rd_type), .rd_addr(cache_rd_addr), .rd_rdy(inst_bus_rdy),
++    .ret_valid(inst_ret_valid && inst_bus_cached), .ret_last(inst_ret_last), .ret_data(inst_ret_data),
++    .wr_req(), .wr_type(), .wr_addr(), .wr_wstrb(), .wr_data(), .wr_rdy(1'b1)
++);
++
++// 类 SRAM 数据请求和取指总线请求在此仲裁。
+ sram_axi_bridge u_sram_axi_bridge(
+     .aclk          (aclk),
+     .aresetn       (aresetn),
+-    .inst_req      (inst_req),
+-    .inst_wr       (inst_wr),
+-    .inst_size     (inst_size),
+-    .inst_wstrb    (inst_wstrb),
+-    .inst_addr     (inst_addr),
+-    .inst_wdata    (inst_wdata),
+-    .inst_addr_ok  (inst_addr_ok),
+-    .inst_data_ok  (inst_data_ok),
+-    .inst_rdata    (inst_rdata),
++    .inst_rd_req   (inst_bus_req),
++    .inst_rd_type  (cache_rd_req ? cache_rd_type : 3'b010),
++    .inst_rd_addr  (cache_rd_req ? cache_rd_addr : inst_addr),
++    .inst_rd_rdy   (inst_bus_rdy),
++    .inst_ret_valid(inst_ret_valid),
++    .inst_ret_last (inst_ret_last),
++    .inst_ret_data (inst_ret_data),
+     .data_req      (data_req),
+     .data_wr       (data_wr),
+     .data_size     (data_size),
+diff --git a/myCPU/sram_axi_bridge.v b/myCPU/sram_axi_bridge.v
+index baef3da..aca4028 100644
+--- a/myCPU/sram_axi_bridge.v
++++ b/myCPU/sram_axi_bridge.v
+@@ -2,16 +2,14 @@ module sram_axi_bridge(
+     input  wire        aclk,
+     input  wire        aresetn,
+ 
+-    // inst SRAM-like interface
+-    input  wire        inst_req,
+-    input  wire        inst_wr,
+-    input  wire [1:0]  inst_size,
+-    input  wire [3:0]  inst_wstrb,
+-    input  wire [31:0] inst_addr,
+-    input  wire [31:0] inst_wdata,
+-    output wire        inst_addr_ok,
+-    output wire        inst_data_ok,
+-    output wire [31:0] inst_rdata,
++    // Instruction reads are either one word or a four-word cache line.
++    input  wire        inst_rd_req,
++    input  wire [2:0]  inst_rd_type,
++    input  wire [31:0] inst_rd_addr,
++    output wire        inst_rd_rdy,
++    output wire        inst_ret_valid,
++    output wire        inst_ret_last,
++    output wire [31:0] inst_ret_data,
+ 
+     // data SRAM-like interface
+     input  wire        data_req,
+@@ -71,7 +69,7 @@ module sram_axi_bridge(
+     output wire        bready
+ );
+ 
+-//========== exp15：类SRAM与AXI单拍传输桥 ==========
++// exp21：取指支持突发读，数据访存仍使用单拍传输
+ //读写共用一个事务槽，数据访存优先于取指；响应完成后再接收下一请求
+ localparam [2:0] ST_IDLE   = 3'd0;
+ localparam [2:0] ST_R_ADDR = 3'd1;
+@@ -84,6 +82,7 @@ localparam [2:0] ST_W_RESP = 3'd6;
+ reg [2:0] state;
+ //请求接收时锁存来源及负载，AXI阻塞期间保持地址和写数据稳定
+ reg       request_is_data;
++reg       request_is_line;
+ reg [31:0] request_addr;
+ reg [1:0]  request_size;
+ reg [3:0]  request_wstrb;
+@@ -92,24 +91,21 @@ reg [31:0] response_rdata;
+ reg        aw_done;  //AW通道已握手，等待W通道时不重复发送
+ reg        w_done;   //W通道已握手，等待AW通道时不重复发送
+ 
+-wire inst_read_request = inst_req && !inst_wr;
+-
+-//数据请求优先；addr_ok表示桥已接收请求，与后续AXI握手分开
++// 数据访存优先，接收请求后直到最后一个响应拍才释放事务槽。
+ assign data_addr_ok = aresetn && state == ST_IDLE && data_req;
+-assign inst_addr_ok = aresetn && state == ST_IDLE && !data_req
+-                    && inst_read_request;
++assign inst_rd_rdy = aresetn && state == ST_IDLE && !data_req;
+ 
+-//读数据先锁存，再以单拍data_ok通知CPU；store在B响应完成后通知
+-assign inst_data_ok = state == ST_R_RESP && !request_is_data;
+-assign data_data_ok = (state == ST_R_RESP && request_is_data)
+-                    || state == ST_W_RESP;
+-assign inst_rdata   = response_rdata;
+-assign data_rdata   = response_rdata;
++wire read_beat = rvalid && rready;
++assign inst_ret_valid = read_beat && !request_is_data;
++assign inst_ret_last = inst_ret_valid && rlast;
++assign inst_ret_data = rdata;
++assign data_data_ok = (state == ST_R_RESP) || (state == ST_W_RESP);
++assign data_rdata = response_rdata;
+ 
+-//AXI均采用单拍传输，ID区分取指与数据访存
++// AXI ID 区分取指与数据访存。Cache 行使用 4 个 32 位递增传输拍。
+ assign arid    = request_is_data ? 4'd1 : 4'd0;
+ assign araddr  = request_addr;
+-assign arlen   = 8'd0;
++assign arlen   = request_is_line ? 8'd3 : 8'd0;
+ assign arsize  = {1'b0, request_size};
+ assign arburst = 2'b01;
+ assign arlock  = 2'b00;
+@@ -142,6 +138,7 @@ always @(posedge aclk) begin
+     if (!aresetn) begin
+         state           <= ST_IDLE;
+         request_is_data <= 1'b0;
++        request_is_line <= 1'b0;
+         request_addr    <= 32'b0;
+         request_size    <= 2'b0;
+         request_wstrb   <= 4'b0;
+@@ -156,10 +153,11 @@ always @(posedge aclk) begin
+                 aw_done <= 1'b0;
+                 w_done  <= 1'b0;
+                 //共用请求锁存逻辑，读写仅在后续状态上分流
+-                if (data_addr_ok || inst_addr_ok) begin
++                if (data_addr_ok || (inst_rd_req && inst_rd_rdy)) begin
+                     request_is_data <= data_addr_ok;
+-                    request_addr    <= data_addr_ok ? data_addr : inst_addr;
+-                    request_size    <= data_addr_ok ? data_size : inst_size;
++                    request_is_line <= !data_addr_ok && (inst_rd_type == 3'b100);
++                    request_addr    <= data_addr_ok ? data_addr : inst_rd_addr;
++                    request_size    <= data_addr_ok ? data_size : 2'b10;
+                     if (data_addr_ok && data_wr) begin
+                         request_wstrb <= data_wstrb;
+                         request_wdata <= data_wdata;
+@@ -174,9 +172,13 @@ always @(posedge aclk) begin
+             end
+ 
+             ST_R_DATA: begin
+-                if (rvalid && rready) begin
+-                    response_rdata <= rdata;
+-                    state          <= ST_R_RESP;
++                if (read_beat && rlast) begin
++                    if (request_is_data) begin
++                        response_rdata <= rdata;
++                        state <= ST_R_RESP;
++                    end else begin
++                        state <= ST_IDLE;
++                    end
+                 end
+             end
+ 

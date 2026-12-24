@@ -1,0 +1,1009 @@
+diff --git a/myCPU/cpu_core.v b/myCPU/cpu_core.v
+index f71d489..caf029e 100644
+--- a/myCPU/cpu_core.v
++++ b/myCPU/cpu_core.v
+@@ -41,8 +41,6 @@ always @(posedge clk) begin
+     end
+ end
+ 
+-wire [31:0] seq_pc;
+-wire [31:0] nextpc;
+ wire        br_taken;
+ wire [31:0] br_target;
+ wire        stall;
+@@ -53,7 +51,6 @@ reg  [31:0] id_pc;
+ reg  [31:0] id_inst;
+ 
+ wire [11:0] alu_op;
+-wire        load_op;
+ wire        src1_is_pc;
+ wire        src2_is_imm;
+ wire        res_from_mem;
+@@ -197,7 +194,7 @@ assign inst_csrxchg = inst_csr && rj != 0 && rj != 1;
+ assign inst_syscall = id_inst[31:15] == 17'h56;
+ assign inst_ertn = id_inst == 32'h06483800;
+ reg id_valid, ex_valid, m_valid, w_valid;
+-// ID段异常判断集中在译码器模块中，顶层仅连接译码结果和异常流水信息。
++//ID段异常判断由译码器完成，核内连接译码结果并传递异常信息
+ wire [63:0] id_decoded_inst = {
+     inst_add_w, inst_sub_w, inst_slt, inst_sltu, inst_nor,
+     inst_and, inst_or, inst_xor, inst_slli_w, inst_srli_w, inst_srai_w,
+@@ -262,7 +259,7 @@ always @(posedge clk) begin
+         ex_csr_num <= 0; ex_csr_mask <= 0; ex_csr_value <= 0;
+         ex_rdcntvl <= 0; ex_rdcntvh <= 0;
+     end else if (mem_busy) begin
+-        // Older memory transaction owns the pipeline; retain the younger EX entry.
++        //访存等待：保持EX段年轻指令及异常、CSR信息
+     end else if (!div_busy) begin
+         ex_valid <= id_valid && !stall;
+         ex_exception <= !stall && id_exception;
+@@ -281,7 +278,7 @@ always @(posedge clk) begin
+         m_csr <= 0; m_csr_we <= 0; m_ertn <= 0;
+         m_csr_num <= 0; m_csr_mask <= 0; m_csr_value <= 0;
+     end else if (mem_busy) begin
+-        // Keep the outstanding memory instruction and its exception metadata.
++        //访存等待：保持MEM段指令及异常、CSR信息
+     end else if (div_busy) begin
+         m_valid <= 0; m_exception <= 0; m_ecode <= 0; m_badv <= 0;
+         m_csr <= 0; m_csr_we <= 0; m_ertn <= 0;
+@@ -298,7 +295,7 @@ always @(posedge clk) begin
+         w_csr <= 0; w_csr_we <= 0; w_ertn <= 0;
+         w_csr_num <= 0; w_csr_mask <= 0; w_csr_value <= 0;
+     end else if (mem_busy) begin
+-        // The previous WB entry commits once; insert bubbles while MEM waits.
++        //访存等待：旧WB指令提交一次，随后向WB插入气泡
+         w_valid <= 0; w_exception <= 0; w_ecode <= 0; w_badv <= 0;
+         w_csr <= 0; w_csr_we <= 0; w_ertn <= 0;
+         w_csr_num <= 0; w_csr_mask <= 0; w_csr_value <= 0;
+@@ -311,12 +308,12 @@ always @(posedge clk) begin
+ end
+ 
+ //========== exp14：类SRAM取指前端 ==========
+-// 保守地只允许一个未完成取指事务。返回的指令先进入单项缓存，再送入ID级；
+-// 因而ID阻塞时不会丢失仅维持一拍的data_ok/rdata。
+-reg         if_waiting;
++//只允许一个未完成取指事务，响应先存入单项缓存，再送入ID段
++//ID阻塞时保留缓存，避免丢失仅维持一拍的data_ok/rdata
++reg         if_waiting;       //取指地址已接收，等待数据响应
+ reg  [31:0] if_waiting_pc;
+-reg         if_discard;
+-reg         if_buffer_valid;
++reg         if_discard;       //已接收的取指被冲刷，返回时丢弃
++reg         if_buffer_valid;  //缓存中存在待送入ID段的指令
+ reg  [31:0] if_buffer_pc;
+ reg  [31:0] if_buffer_inst;
+ 
+@@ -325,8 +322,6 @@ wire id_allowin  = !id_valid || id_ready_go;
+ wire fetch_idle  = !if_waiting && !if_buffer_valid;
+ wire [31:0] fetch_addr = br_taken ? br_target : pc;
+ 
+-assign seq_pc           = pc + 32'd4;
+-assign nextpc           = br_taken ? br_target : seq_pc;
+ assign inst_sram_req    = valid && fetch_idle && id_allowin
+                         && !pipeline_flush && !reset;
+ assign inst_sram_wr     = 1'b0;
+@@ -345,16 +340,14 @@ always @(posedge clk) begin
+         if_buffer_pc    <= 32'h1c000000;
+         if_buffer_inst  <= 32'b0;
+     end else begin
+-        // A redirect invalidates every younger buffered instruction.  An
+-        // already accepted request cannot be withdrawn, so discard its reply.
++        //异常/返回冲刷清除年轻取指缓存；已接收的请求仍需等待响应并丢弃
+         if (pipeline_flush) begin
+             pc              <= flush_target;
+             if_buffer_valid <= 1'b0;
+             if (if_waiting && !inst_sram_data_ok)
+                 if_discard <= 1'b1;
+         end else if (br_taken) begin
+-            // With the one-request policy there is no older outstanding fetch
+-            // when a branch in ID is resolved; issue/latch the target directly.
++            //分支在ID段解析，当拍若目标地址被接收，PC直接推进到目标的下一条
+             pc <= (inst_sram_req && inst_sram_addr_ok)
+                 ? br_target + 32'd4 : br_target;
+             if_buffer_valid <= 1'b0;
+@@ -660,7 +653,7 @@ always @(posedge clk) begin
+         ex_mem_size <= 2'b00; ex_mem_sign <= 1'b0;
+     end
+     else if (mem_busy) begin
+-        // Older MEM request is still outstanding; retain the younger EX entry.
++        //访存等待：保持EX段指令及操作数
+     end
+     else if (div_busy) begin
+         //除法冻结：EX段保持除法指令（含操作数），不能被气泡覆盖
+@@ -779,7 +772,7 @@ always @(posedge clk) begin
+         m_mem_size <= 2'b00; m_mem_sign <= 1'b0;
+     end
+     else if (mem_busy) begin
+-        // Hold the memory operation until its data response arrives.
++        //访存等待：保持MEM段指令，直到data_ok返回
+     end
+     else if (div_busy) begin
+         //除法冻结：EX段不放行，向MEM段插气泡（MEM/WB正常流走，
+@@ -813,15 +806,15 @@ assign st_we_mask = (m_mem_size == 2'b01) ? (4'b0001 << m_alu_result[1:0]) :   /
+                                                              : 4'b0011)
+                                           : 4'b1111;                           //st.w
+ wire m_mem_access = m_valid && (m_mem_re || m_mem_we);
+-reg  data_req_sent;
++reg  data_req_sent;  //访存地址已接收，等待响应期间不重复发出请求
+ 
+-// 所有load/store都等待data_ok；这样下一条load不会误收上一条store的响应。
++//load/store均等待data_ok后推进，防止后续load误收前一条store的响应
+ assign mem_busy        = m_mem_access && !data_sram_data_ok;
+ assign data_sram_req   = m_mem_access && !data_req_sent && !pipeline_flush;
+ assign data_sram_wr    = m_mem_we;
+-assign data_sram_size  = (m_mem_size == 2'b01) ? 2'b00 :  // byte
+-                         (m_mem_size == 2'b10) ? 2'b01 :  // half
+-                                                2'b10;   // word
++assign data_sram_size  = (m_mem_size == 2'b01) ? 2'b00 :  //字节
++                         (m_mem_size == 2'b10) ? 2'b01 :  //半字
++                                                2'b10;   //字
+ assign data_sram_wstrb = (m_mem_we && !pipeline_flush) ? st_we_mask : 4'b0000;
+ assign data_sram_addr  = m_alu_result;
+ assign data_sram_wdata = (m_mem_size == 2'b01) ? {4{m_st_data[ 7:0]}} :
+@@ -852,15 +845,8 @@ reg [1:0]  w_addr_low;
+ reg [31:0] w_mem_rdata;
+ 
+ always @(posedge clk) begin
+-    if (reset || pipeline_flush) begin
+-        w_pc <= 32'h1c000000; w_alu_result <= 32'h0;
+-        w_gr_we <= 1'b0; w_res_from_mem <= 1'b0;
+-        w_dest <= 5'h0;
+-        w_mem_size <= 2'b00; w_mem_sign <= 1'b0; w_addr_low <= 2'b00;
+-        w_mem_rdata <= 32'b0;
+-    end
+-    else if (mem_busy) begin
+-        // Commit the old WB entry once, then keep WB as a bubble while MEM waits.
++    //访存等待时旧WB指令仅提交一次，随后清空WB，处理方式与复位/冲刷相同
++    if (reset || pipeline_flush || mem_busy) begin
+         w_pc <= 32'h1c000000; w_alu_result <= 32'h0;
+         w_gr_we <= 1'b0; w_res_from_mem <= 1'b0;
+         w_dest <= 5'h0;
+@@ -886,7 +872,7 @@ end
+ //EX段普通ALU与乘法结果当拍就绪，从ex_result前递；
+ //除法仍在complete后阻塞RAW后继1拍，再从MEM段前递；
+ //MEM段仅非load指令结果已就绪(~res_from_mem)；
+-//WB段load数据本拍已从BRAM返回，ALU与load结果均可前递
++//load响应在MEM结束时锁存至w_mem_rdata，WB段可前递扩展后的结果
+ //距离≥4的RAW由寄存器堆天然满足（WB末写回，下一拍即可读出新值）
+ //exp12：CSR读结果直到WB段才产生，EX/MEM前递必须排除CSR指令，不能前递其ALU占位值
+ //WB前递统一使用final_result，CSR返回的旧值与普通算术/load结果一样可供ID段使用
+@@ -906,7 +892,7 @@ assign rkd_value = ex_fwd2 ? ex_result    :
+                    w_fwd2  ? final_result : rf_rdata2;
+ 
+ //load-use/除法RAW数据冒险；乘法已支持EX段前递，无需额外阻塞
+-//  load：数据WB拍才返回，EX/MEM拍无法前递
++//  load：MEM等待响应，数据锁存到WB后才能前递
+ //  除法：结果complete拍才就绪；解冻拍(complete=1, div_busy=0)若ID为RAW后继，
+ //        ex_fwd仍给不出div结果（alu_result为垃圾值），必须再阻塞1拍，
+ //        之后div进MEM由m_fwd前递
+@@ -933,7 +919,7 @@ wire id_src2_hazard = id_uses_rkd & (rf_raddr2 != 5'd0) &
+ wire csr_int_hazard = (ex_valid && ex_csr_we) || (m_valid && m_csr_we) || (w_valid && w_csr_we);
+ assign stall = id_valid && (id_src1_hazard | id_src2_hazard | csr_int_hazard);
+ 
+-//WB段：load数据本拍已从BRAM返回，组合选出后拍末写回
++//WB段：从已锁存的load响应中组合选择并扩展，拍末写回
+ //exp11：load字节/半字按MEM段地址低2位从32位返回值中选取（多路选择器），
+ //再依指令做符号/零扩展（ld.b/ld.h符号扩展，ld.bu/ld.hu零扩展）
+ //扩展结果作用于final_result，写回与w_fwd前递自动获得正确的扩展值
+diff --git a/myCPU/decoder.v b/myCPU/decoder.v
+index d01e9b0..362d2cd 100644
+--- a/myCPU/decoder.v
++++ b/myCPU/decoder.v
+@@ -1,25 +1,27 @@
+-module id_exception_decoder(
+-    input  wire [63:0] decoded_inst,
+-    input  wire [31:0] id_pc,
+-    input  wire        id_valid,
+-    input  wire        has_int,
+-    input  wire        inst_syscall,
+-    input  wire        inst_break,
+-    output wire        inst_known,
+-    output wire        id_adef,
+-    output wire        id_exception,
+-    output wire [ 5:0] id_ecode
+-);
+-
+-assign inst_known  = |decoded_inst;
+-assign id_adef     = |id_pc[1:0];
+-assign id_exception = id_valid
+-                    && (has_int || id_adef || inst_syscall
+-                                  || inst_break || !inst_known);
+-assign id_ecode = has_int      ? 6'h00 :
+-                  id_adef       ? 6'h08 :
+-                  inst_syscall  ? 6'h0b :
+-                  inst_break    ? 6'h0c :
+-                                  6'h0d;
+-
+-endmodule
++//ID段异常译码：中断 > 取指地址错 > syscall > break > 非法指令
++module id_exception_decoder(
++    input  wire [63:0] decoded_inst,
++    input  wire [31:0] id_pc,
++    input  wire        id_valid,
++    input  wire        has_int,
++    input  wire        inst_syscall,
++    input  wire        inst_break,
++    output wire        inst_known,
++    output wire        id_adef,
++    output wire        id_exception,
++    output wire [ 5:0] id_ecode
++);
++
++//有效指令才产生异常；异常码按同一优先级选择
++assign inst_known  = |decoded_inst;
++assign id_adef     = |id_pc[1:0];
++assign id_exception = id_valid
++                    && (has_int || id_adef || inst_syscall
++                                  || inst_break || !inst_known);
++assign id_ecode = has_int      ? 6'h00 :
++                  id_adef       ? 6'h08 :
++                  inst_syscall  ? 6'h0b :
++                  inst_break    ? 6'h0c :
++                                  6'h0d;
++
++endmodule
+diff --git a/myCPU/mycpu_top.v b/myCPU/mycpu_top.v
+index 6292fed..4e1c325 100644
+--- a/myCPU/mycpu_top.v
++++ b/myCPU/mycpu_top.v
+@@ -1,159 +1,164 @@
+-module mycpu_top(
+-    input  wire        aclk,
+-    input  wire        aresetn,
+-
+-    output wire [3:0]  arid,
+-    output wire [31:0] araddr,
+-    output wire [7:0]  arlen,
+-    output wire [2:0]  arsize,
+-    output wire [1:0]  arburst,
+-    output wire [1:0]  arlock,
+-    output wire [3:0]  arcache,
+-    output wire [2:0]  arprot,
+-    output wire        arvalid,
+-    input  wire        arready,
+-
+-    input  wire [3:0]  rid,
+-    input  wire [31:0] rdata,
+-    input  wire [1:0]  rresp,
+-    input  wire        rlast,
+-    input  wire        rvalid,
+-    output wire        rready,
+-
+-    output wire [3:0]  awid,
+-    output wire [31:0] awaddr,
+-    output wire [7:0]  awlen,
+-    output wire [2:0]  awsize,
+-    output wire [1:0]  awburst,
+-    output wire [1:0]  awlock,
+-    output wire [3:0]  awcache,
+-    output wire [2:0]  awprot,
+-    output wire        awvalid,
+-    input  wire        awready,
+-
+-    output wire [3:0]  wid,
+-    output wire [31:0] wdata,
+-    output wire [3:0]  wstrb,
+-    output wire        wlast,
+-    output wire        wvalid,
+-    input  wire        wready,
+-
+-    input  wire [3:0]  bid,
+-    input  wire [1:0]  bresp,
+-    input  wire        bvalid,
+-    output wire        bready,
+-
+-    output wire [31:0] debug_wb_pc,
+-    output wire [3:0]  debug_wb_rf_we,
+-    output wire [4:0]  debug_wb_rf_wnum,
+-    output wire [31:0] debug_wb_rf_wdata
+-);
+-
+-wire        inst_req;
+-wire        inst_wr;
+-wire [1:0]  inst_size;
+-wire [3:0]  inst_wstrb;
+-wire [31:0] inst_addr;
+-wire [31:0] inst_wdata;
+-wire        inst_addr_ok;
+-wire        inst_data_ok;
+-wire [31:0] inst_rdata;
+-
+-wire        data_req;
+-wire        data_wr;
+-wire [1:0]  data_size;
+-wire [3:0]  data_wstrb;
+-wire [31:0] data_addr;
+-wire [31:0] data_wdata;
+-wire        data_addr_ok;
+-wire        data_data_ok;
+-wire [31:0] data_rdata;
+-
+-cpu_core u_cpu_core(
+-    .clk                (aclk),
+-    .resetn             (aresetn),
+-    .hw_int             (8'b0),
+-    .inst_sram_req      (inst_req),
+-    .inst_sram_wr       (inst_wr),
+-    .inst_sram_size     (inst_size),
+-    .inst_sram_wstrb    (inst_wstrb),
+-    .inst_sram_addr     (inst_addr),
+-    .inst_sram_wdata    (inst_wdata),
+-    .inst_sram_addr_ok  (inst_addr_ok),
+-    .inst_sram_data_ok  (inst_data_ok),
+-    .inst_sram_rdata    (inst_rdata),
+-    .data_sram_req      (data_req),
+-    .data_sram_wr       (data_wr),
+-    .data_sram_size     (data_size),
+-    .data_sram_wstrb    (data_wstrb),
+-    .data_sram_addr     (data_addr),
+-    .data_sram_wdata    (data_wdata),
+-    .data_sram_addr_ok  (data_addr_ok),
+-    .data_sram_data_ok  (data_data_ok),
+-    .data_sram_rdata    (data_rdata),
+-    .debug_wb_pc        (debug_wb_pc),
+-    .debug_wb_rf_we     (debug_wb_rf_we),
+-    .debug_wb_rf_wnum   (debug_wb_rf_wnum),
+-    .debug_wb_rf_wdata  (debug_wb_rf_wdata)
+-);
+-
+-sram_axi_bridge u_sram_axi_bridge(
+-    .aclk          (aclk),
+-    .aresetn       (aresetn),
+-    .inst_req      (inst_req),
+-    .inst_wr       (inst_wr),
+-    .inst_size     (inst_size),
+-    .inst_wstrb    (inst_wstrb),
+-    .inst_addr     (inst_addr),
+-    .inst_wdata    (inst_wdata),
+-    .inst_addr_ok  (inst_addr_ok),
+-    .inst_data_ok  (inst_data_ok),
+-    .inst_rdata    (inst_rdata),
+-    .data_req      (data_req),
+-    .data_wr       (data_wr),
+-    .data_size     (data_size),
+-    .data_wstrb    (data_wstrb),
+-    .data_addr     (data_addr),
+-    .data_wdata    (data_wdata),
+-    .data_addr_ok  (data_addr_ok),
+-    .data_data_ok  (data_data_ok),
+-    .data_rdata    (data_rdata),
+-    .arid          (arid),
+-    .araddr        (araddr),
+-    .arlen         (arlen),
+-    .arsize        (arsize),
+-    .arburst       (arburst),
+-    .arlock        (arlock),
+-    .arcache       (arcache),
+-    .arprot        (arprot),
+-    .arvalid       (arvalid),
+-    .arready       (arready),
+-    .rid           (rid),
+-    .rdata         (rdata),
+-    .rresp         (rresp),
+-    .rlast         (rlast),
+-    .rvalid        (rvalid),
+-    .rready        (rready),
+-    .awid          (awid),
+-    .awaddr        (awaddr),
+-    .awlen         (awlen),
+-    .awsize        (awsize),
+-    .awburst       (awburst),
+-    .awlock        (awlock),
+-    .awcache       (awcache),
+-    .awprot        (awprot),
+-    .awvalid       (awvalid),
+-    .awready       (awready),
+-    .wid           (wid),
+-    .wdata         (wdata),
+-    .wstrb         (wstrb),
+-    .wlast         (wlast),
+-    .wvalid        (wvalid),
+-    .wready        (wready),
+-    .bid           (bid),
+-    .bresp         (bresp),
+-    .bvalid        (bvalid),
+-    .bready        (bready)
+-);
+-
+-endmodule
++//========== exp15：CPU核与AXI桥连接 ==========
++//核内使用类SRAM接口，经桥接为AXI单拍访问；本实验外部硬件中断接0
++module mycpu_top(
++    input  wire        aclk,
++    input  wire        aresetn,
++
++    output wire [3:0]  arid,
++    output wire [31:0] araddr,
++    output wire [7:0]  arlen,
++    output wire [2:0]  arsize,
++    output wire [1:0]  arburst,
++    output wire [1:0]  arlock,
++    output wire [3:0]  arcache,
++    output wire [2:0]  arprot,
++    output wire        arvalid,
++    input  wire        arready,
++
++    input  wire [3:0]  rid,
++    input  wire [31:0] rdata,
++    input  wire [1:0]  rresp,
++    input  wire        rlast,
++    input  wire        rvalid,
++    output wire        rready,
++
++    output wire [3:0]  awid,
++    output wire [31:0] awaddr,
++    output wire [7:0]  awlen,
++    output wire [2:0]  awsize,
++    output wire [1:0]  awburst,
++    output wire [1:0]  awlock,
++    output wire [3:0]  awcache,
++    output wire [2:0]  awprot,
++    output wire        awvalid,
++    input  wire        awready,
++
++    output wire [3:0]  wid,
++    output wire [31:0] wdata,
++    output wire [3:0]  wstrb,
++    output wire        wlast,
++    output wire        wvalid,
++    input  wire        wready,
++
++    input  wire [3:0]  bid,
++    input  wire [1:0]  bresp,
++    input  wire        bvalid,
++    output wire        bready,
++
++    output wire [31:0] debug_wb_pc,
++    output wire [3:0]  debug_wb_rf_we,
++    output wire [4:0]  debug_wb_rf_wnum,
++    output wire [31:0] debug_wb_rf_wdata
++);
++
++//核与桥之间的取指、数据访存握手信号
++wire        inst_req;
++wire        inst_wr;
++wire [1:0]  inst_size;
++wire [3:0]  inst_wstrb;
++wire [31:0] inst_addr;
++wire [31:0] inst_wdata;
++wire        inst_addr_ok;
++wire        inst_data_ok;
++wire [31:0] inst_rdata;
++
++wire        data_req;
++wire        data_wr;
++wire [1:0]  data_size;
++wire [3:0]  data_wstrb;
++wire [31:0] data_addr;
++wire [31:0] data_wdata;
++wire        data_addr_ok;
++wire        data_data_ok;
++wire [31:0] data_rdata;
++
++//CPU流水线与异常控制
++cpu_core u_cpu_core(
++    .clk                (aclk),
++    .resetn             (aresetn),
++    .hw_int             (8'b0),
++    .inst_sram_req      (inst_req),
++    .inst_sram_wr       (inst_wr),
++    .inst_sram_size     (inst_size),
++    .inst_sram_wstrb    (inst_wstrb),
++    .inst_sram_addr     (inst_addr),
++    .inst_sram_wdata    (inst_wdata),
++    .inst_sram_addr_ok  (inst_addr_ok),
++    .inst_sram_data_ok  (inst_data_ok),
++    .inst_sram_rdata    (inst_rdata),
++    .data_sram_req      (data_req),
++    .data_sram_wr       (data_wr),
++    .data_sram_size     (data_size),
++    .data_sram_wstrb    (data_wstrb),
++    .data_sram_addr     (data_addr),
++    .data_sram_wdata    (data_wdata),
++    .data_sram_addr_ok  (data_addr_ok),
++    .data_sram_data_ok  (data_data_ok),
++    .data_sram_rdata    (data_rdata),
++    .debug_wb_pc        (debug_wb_pc),
++    .debug_wb_rf_we     (debug_wb_rf_we),
++    .debug_wb_rf_wnum   (debug_wb_rf_wnum),
++    .debug_wb_rf_wdata  (debug_wb_rf_wdata)
++);
++
++//类SRAM请求仲裁与AXI五通道握手
++sram_axi_bridge u_sram_axi_bridge(
++    .aclk          (aclk),
++    .aresetn       (aresetn),
++    .inst_req      (inst_req),
++    .inst_wr       (inst_wr),
++    .inst_size     (inst_size),
++    .inst_wstrb    (inst_wstrb),
++    .inst_addr     (inst_addr),
++    .inst_wdata    (inst_wdata),
++    .inst_addr_ok  (inst_addr_ok),
++    .inst_data_ok  (inst_data_ok),
++    .inst_rdata    (inst_rdata),
++    .data_req      (data_req),
++    .data_wr       (data_wr),
++    .data_size     (data_size),
++    .data_wstrb    (data_wstrb),
++    .data_addr     (data_addr),
++    .data_wdata    (data_wdata),
++    .data_addr_ok  (data_addr_ok),
++    .data_data_ok  (data_data_ok),
++    .data_rdata    (data_rdata),
++    .arid          (arid),
++    .araddr        (araddr),
++    .arlen         (arlen),
++    .arsize        (arsize),
++    .arburst       (arburst),
++    .arlock        (arlock),
++    .arcache       (arcache),
++    .arprot        (arprot),
++    .arvalid       (arvalid),
++    .arready       (arready),
++    .rid           (rid),
++    .rdata         (rdata),
++    .rresp         (rresp),
++    .rlast         (rlast),
++    .rvalid        (rvalid),
++    .rready        (rready),
++    .awid          (awid),
++    .awaddr        (awaddr),
++    .awlen         (awlen),
++    .awsize        (awsize),
++    .awburst       (awburst),
++    .awlock        (awlock),
++    .awcache       (awcache),
++    .awprot        (awprot),
++    .awvalid       (awvalid),
++    .awready       (awready),
++    .wid           (wid),
++    .wdata         (wdata),
++    .wstrb         (wstrb),
++    .wlast         (wlast),
++    .wvalid        (wvalid),
++    .wready        (wready),
++    .bid           (bid),
++    .bresp         (bresp),
++    .bvalid        (bvalid),
++    .bready        (bready)
++);
++
++endmodule
+diff --git a/myCPU/sram_axi_bridge.v b/myCPU/sram_axi_bridge.v
+index df76207..69fcee8 100644
+--- a/myCPU/sram_axi_bridge.v
++++ b/myCPU/sram_axi_bridge.v
+@@ -1,220 +1,212 @@
+-module sram_axi_bridge(
+-    input  wire        aclk,
+-    input  wire        aresetn,
+-
+-    // instruction SRAM-like slave port
+-    input  wire        inst_req,
+-    input  wire        inst_wr,
+-    input  wire [1:0]  inst_size,
+-    input  wire [3:0]  inst_wstrb,
+-    input  wire [31:0] inst_addr,
+-    input  wire [31:0] inst_wdata,
+-    output wire        inst_addr_ok,
+-    output wire        inst_data_ok,
+-    output wire [31:0] inst_rdata,
+-
+-    // data SRAM-like slave port
+-    input  wire        data_req,
+-    input  wire        data_wr,
+-    input  wire [1:0]  data_size,
+-    input  wire [3:0]  data_wstrb,
+-    input  wire [31:0] data_addr,
+-    input  wire [31:0] data_wdata,
+-    output wire        data_addr_ok,
+-    output wire        data_data_ok,
+-    output wire [31:0] data_rdata,
+-
+-    // AXI master read address channel
+-    output wire [3:0]  arid,
+-    output wire [31:0] araddr,
+-    output wire [7:0]  arlen,
+-    output wire [2:0]  arsize,
+-    output wire [1:0]  arburst,
+-    output wire [1:0]  arlock,
+-    output wire [3:0]  arcache,
+-    output wire [2:0]  arprot,
+-    output wire        arvalid,
+-    input  wire        arready,
+-
+-    // AXI master read response channel
+-    input  wire [3:0]  rid,
+-    input  wire [31:0] rdata,
+-    input  wire [1:0]  rresp,
+-    input  wire        rlast,
+-    input  wire        rvalid,
+-    output wire        rready,
+-
+-    // AXI master write address channel
+-    output wire [3:0]  awid,
+-    output wire [31:0] awaddr,
+-    output wire [7:0]  awlen,
+-    output wire [2:0]  awsize,
+-    output wire [1:0]  awburst,
+-    output wire [1:0]  awlock,
+-    output wire [3:0]  awcache,
+-    output wire [2:0]  awprot,
+-    output wire        awvalid,
+-    input  wire        awready,
+-
+-    // AXI master write data channel
+-    output wire [3:0]  wid,
+-    output wire [31:0] wdata,
+-    output wire [3:0]  wstrb,
+-    output wire        wlast,
+-    output wire        wvalid,
+-    input  wire        wready,
+-
+-    // AXI master write response channel
+-    input  wire [3:0]  bid,
+-    input  wire [1:0]  bresp,
+-    input  wire        bvalid,
+-    output wire        bready
+-);
+-
+-localparam [2:0] ST_IDLE   = 3'd0;
+-localparam [2:0] ST_R_ADDR = 3'd1;
+-localparam [2:0] ST_R_DATA = 3'd2;
+-localparam [2:0] ST_R_RESP = 3'd3;
+-localparam [2:0] ST_W_SEND = 3'd4;
+-localparam [2:0] ST_W_DATA = 3'd5;
+-localparam [2:0] ST_W_RESP = 3'd6;
+-
+-reg [2:0] state;
+-reg       request_is_data;
+-reg [31:0] request_addr;
+-reg [1:0]  request_size;
+-reg [3:0]  request_wstrb;
+-reg [31:0] request_wdata;
+-reg [31:0] response_rdata;
+-reg        aw_done;
+-reg        w_done;
+-
+-wire data_write_request = data_req && data_wr;
+-wire data_read_request  = data_req && !data_wr;
+-wire inst_read_request  = inst_req && !inst_wr;
+-
+-// A data access has priority over an instruction fetch.  Address acceptance
+-// is deliberately independent of AXI valid/ready so that the SRAM-like side
+-// observes exactly one transaction for every accepted request.
+-assign data_addr_ok = aresetn && state == ST_IDLE
+-                    && (data_write_request || data_read_request);
+-assign inst_addr_ok = aresetn && state == ST_IDLE
+-                    && !data_write_request && !data_read_request
+-                    && inst_read_request;
+-
+-assign inst_data_ok = state == ST_R_RESP && !request_is_data;
+-assign data_data_ok = (state == ST_R_RESP && request_is_data)
+-                    || state == ST_W_RESP;
+-assign inst_rdata   = response_rdata;
+-assign data_rdata   = response_rdata;
+-
+-assign arid    = request_is_data ? 4'd1 : 4'd0;
+-assign araddr  = request_addr;
+-assign arlen   = 8'd0;
+-assign arsize  = {1'b0, request_size};
+-assign arburst = 2'b01;
+-assign arlock  = 2'b00;
+-assign arcache = 4'b0000;
+-assign arprot  = 3'b000;
+-assign arvalid = aresetn && state == ST_R_ADDR;
+-assign rready  = aresetn && state == ST_R_DATA;
+-
+-assign awid    = 4'd1;
+-assign awaddr  = request_addr;
+-assign awlen   = 8'd0;
+-assign awsize  = {1'b0, request_size};
+-assign awburst = 2'b01;
+-assign awlock  = 2'b00;
+-assign awcache = 4'b0000;
+-assign awprot  = 3'b000;
+-assign awvalid = aresetn && state == ST_W_SEND && !aw_done;
+-
+-assign wid     = 4'd1;
+-assign wdata   = request_wdata;
+-assign wstrb   = request_wstrb;
+-assign wlast   = 1'b1;
+-assign wvalid  = aresetn && state == ST_W_SEND && !w_done;
+-assign bready  = aresetn && state == ST_W_DATA;
+-
+-wire aw_handshake = awvalid && awready;
+-wire w_handshake  = wvalid && wready;
+-
+-always @(posedge aclk) begin
+-    if (!aresetn) begin
+-        state           <= ST_IDLE;
+-        request_is_data <= 1'b0;
+-        request_addr    <= 32'b0;
+-        request_size    <= 2'b0;
+-        request_wstrb   <= 4'b0;
+-        request_wdata   <= 32'b0;
+-        response_rdata  <= 32'b0;
+-        aw_done         <= 1'b0;
+-        w_done          <= 1'b0;
+-    end
+-    else begin
+-        case (state)
+-            ST_IDLE: begin
+-                aw_done <= 1'b0;
+-                w_done  <= 1'b0;
+-                if (data_write_request) begin
+-                    request_is_data <= 1'b1;
+-                    request_addr    <= data_addr;
+-                    request_size    <= data_size;
+-                    request_wstrb   <= data_wstrb;
+-                    request_wdata   <= data_wdata;
+-                    state           <= ST_W_SEND;
+-                end
+-                else if (data_read_request) begin
+-                    request_is_data <= 1'b1;
+-                    request_addr    <= data_addr;
+-                    request_size    <= data_size;
+-                    state           <= ST_R_ADDR;
+-                end
+-                else if (inst_read_request) begin
+-                    request_is_data <= 1'b0;
+-                    request_addr    <= inst_addr;
+-                    request_size    <= inst_size;
+-                    state           <= ST_R_ADDR;
+-                end
+-            end
+-
+-            ST_R_ADDR: begin
+-                if (arvalid && arready)
+-                    state <= ST_R_DATA;
+-            end
+-
+-            ST_R_DATA: begin
+-                if (rvalid && rready) begin
+-                    response_rdata <= rdata;
+-                    state          <= ST_R_RESP;
+-                end
+-            end
+-
+-            ST_R_RESP: begin
+-                state <= ST_IDLE;
+-            end
+-
+-            ST_W_SEND: begin
+-                if (aw_handshake)
+-                    aw_done <= 1'b1;
+-                if (w_handshake)
+-                    w_done <= 1'b1;
+-                if ((aw_done || aw_handshake) && (w_done || w_handshake))
+-                    state <= ST_W_DATA;
+-            end
+-
+-            ST_W_DATA: begin
+-                if (bvalid && bready)
+-                    state <= ST_W_RESP;
+-            end
+-
+-            ST_W_RESP: begin
+-                state <= ST_IDLE;
+-            end
+-
+-            default: state <= ST_IDLE;
+-        endcase
+-    end
+-end
+-
+-endmodule
++module sram_axi_bridge(
++    input  wire        aclk,
++    input  wire        aresetn,
++
++    // inst SRAM-like interface
++    input  wire        inst_req,
++    input  wire        inst_wr,
++    input  wire [1:0]  inst_size,
++    input  wire [3:0]  inst_wstrb,
++    input  wire [31:0] inst_addr,
++    input  wire [31:0] inst_wdata,
++    output wire        inst_addr_ok,
++    output wire        inst_data_ok,
++    output wire [31:0] inst_rdata,
++
++    // data SRAM-like interface
++    input  wire        data_req,
++    input  wire        data_wr,
++    input  wire [1:0]  data_size,
++    input  wire [3:0]  data_wstrb,
++    input  wire [31:0] data_addr,
++    input  wire [31:0] data_wdata,
++    output wire        data_addr_ok,
++    output wire        data_data_ok,
++    output wire [31:0] data_rdata,
++
++    //AXI读地址通道
++    output wire [3:0]  arid,
++    output wire [31:0] araddr,
++    output wire [7:0]  arlen,
++    output wire [2:0]  arsize,
++    output wire [1:0]  arburst,
++    output wire [1:0]  arlock,
++    output wire [3:0]  arcache,
++    output wire [2:0]  arprot,
++    output wire        arvalid,
++    input  wire        arready,
++
++    //AXI读响应通道
++    input  wire [3:0]  rid,
++    input  wire [31:0] rdata,
++    input  wire [1:0]  rresp,
++    input  wire        rlast,
++    input  wire        rvalid,
++    output wire        rready,
++
++    //AXI写地址通道
++    output wire [3:0]  awid,
++    output wire [31:0] awaddr,
++    output wire [7:0]  awlen,
++    output wire [2:0]  awsize,
++    output wire [1:0]  awburst,
++    output wire [1:0]  awlock,
++    output wire [3:0]  awcache,
++    output wire [2:0]  awprot,
++    output wire        awvalid,
++    input  wire        awready,
++
++    //AXI写数据通道
++    output wire [3:0]  wid,
++    output wire [31:0] wdata,
++    output wire [3:0]  wstrb,
++    output wire        wlast,
++    output wire        wvalid,
++    input  wire        wready,
++
++    //AXI写响应通道
++    input  wire [3:0]  bid,
++    input  wire [1:0]  bresp,
++    input  wire        bvalid,
++    output wire        bready
++);
++
++//========== exp15：类SRAM与AXI单拍传输桥 ==========
++//读写共用一个事务槽，数据访存优先于取指；响应完成后再接收下一请求
++localparam [2:0] ST_IDLE   = 3'd0;
++localparam [2:0] ST_R_ADDR = 3'd1;
++localparam [2:0] ST_R_DATA = 3'd2;
++localparam [2:0] ST_R_RESP = 3'd3;
++localparam [2:0] ST_W_SEND = 3'd4;
++localparam [2:0] ST_W_WAIT = 3'd5;
++localparam [2:0] ST_W_RESP = 3'd6;
++
++reg [2:0] state;
++//请求接收时锁存来源及负载，AXI阻塞期间保持地址和写数据稳定
++reg       request_is_data;
++reg [31:0] request_addr;
++reg [1:0]  request_size;
++reg [3:0]  request_wstrb;
++reg [31:0] request_wdata;
++reg [31:0] response_rdata;
++reg        aw_done;  //AW通道已握手，等待W通道时不重复发送
++reg        w_done;   //W通道已握手，等待AW通道时不重复发送
++
++wire inst_read_request = inst_req && !inst_wr;
++
++//数据请求优先；addr_ok表示桥已接收请求，与后续AXI握手分开
++assign data_addr_ok = aresetn && state == ST_IDLE && data_req;
++assign inst_addr_ok = aresetn && state == ST_IDLE && !data_req
++                    && inst_read_request;
++
++//读数据先锁存，再以单拍data_ok通知CPU；store在B响应完成后通知
++assign inst_data_ok = state == ST_R_RESP && !request_is_data;
++assign data_data_ok = (state == ST_R_RESP && request_is_data)
++                    || state == ST_W_RESP;
++assign inst_rdata   = response_rdata;
++assign data_rdata   = response_rdata;
++
++//AXI均采用单拍传输，ID区分取指与数据访存
++assign arid    = request_is_data ? 4'd1 : 4'd0;
++assign araddr  = request_addr;
++assign arlen   = 8'd0;
++assign arsize  = {1'b0, request_size};
++assign arburst = 2'b01;
++assign arlock  = 2'b00;
++assign arcache = 4'b0000;
++assign arprot  = 3'b000;
++assign arvalid = aresetn && state == ST_R_ADDR;
++assign rready  = aresetn && state == ST_R_DATA;
++
++assign awid    = 4'd1;
++assign awaddr  = request_addr;
++assign awlen   = 8'd0;
++assign awsize  = {1'b0, request_size};
++assign awburst = 2'b01;
++assign awlock  = 2'b00;
++assign awcache = 4'b0000;
++assign awprot  = 3'b000;
++assign awvalid = aresetn && state == ST_W_SEND && !aw_done;
++
++assign wid     = 4'd1;
++assign wdata   = request_wdata;
++assign wstrb   = request_wstrb;
++assign wlast   = 1'b1;
++assign wvalid  = aresetn && state == ST_W_SEND && !w_done;
++assign bready  = aresetn && state == ST_W_WAIT;
++
++wire aw_handshake = awvalid && awready;
++wire w_handshake  = wvalid && wready;
++
++always @(posedge aclk) begin
++    if (!aresetn) begin
++        state           <= ST_IDLE;
++        request_is_data <= 1'b0;
++        request_addr    <= 32'b0;
++        request_size    <= 2'b0;
++        request_wstrb   <= 4'b0;
++        request_wdata   <= 32'b0;
++        response_rdata  <= 32'b0;
++        aw_done         <= 1'b0;
++        w_done          <= 1'b0;
++    end
++    else begin
++        case (state)
++            ST_IDLE: begin
++                aw_done <= 1'b0;
++                w_done  <= 1'b0;
++                //共用请求锁存逻辑，读写仅在后续状态上分流
++                if (data_addr_ok || inst_addr_ok) begin
++                    request_is_data <= data_addr_ok;
++                    request_addr    <= data_addr_ok ? data_addr : inst_addr;
++                    request_size    <= data_addr_ok ? data_size : inst_size;
++                    if (data_addr_ok && data_wr) begin
++                        request_wstrb <= data_wstrb;
++                        request_wdata <= data_wdata;
++                    end
++                    state <= (data_addr_ok && data_wr) ? ST_W_SEND : ST_R_ADDR;
++                end
++            end
++
++            ST_R_ADDR: begin
++                if (arvalid && arready)
++                    state <= ST_R_DATA;
++            end
++
++            ST_R_DATA: begin
++                if (rvalid && rready) begin
++                    response_rdata <= rdata;
++                    state          <= ST_R_RESP;
++                end
++            end
++
++            ST_R_RESP: begin
++                state <= ST_IDLE;
++            end
++
++            ST_W_SEND: begin
++                //AW/W独立握手，两者均完成后才能进入B响应等待状态
++                if (aw_handshake)
++                    aw_done <= 1'b1;
++                if (w_handshake)
++                    w_done <= 1'b1;
++                if ((aw_done || aw_handshake) && (w_done || w_handshake))
++                    state <= ST_W_WAIT;
++            end
++
++            ST_W_WAIT: begin
++                //写响应仅消费一次，下一拍产生data_data_ok
++                if (bvalid && bready)
++                    state <= ST_W_RESP;
++            end
++
++            ST_W_RESP: begin
++                state <= ST_IDLE;
++            end
++
++            default: state <= ST_IDLE;
++        endcase
++    end
++end
++
++endmodule

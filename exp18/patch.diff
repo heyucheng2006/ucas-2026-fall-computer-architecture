@@ -1,0 +1,295 @@
+diff --git a/myCPU/cpu_core.v b/myCPU/cpu_core.v
+index b167658..c485929 100644
+--- a/myCPU/cpu_core.v
++++ b/myCPU/cpu_core.v
+@@ -179,7 +179,10 @@ reg ex_res_from_mem;
+ reg [31:0] w_pc;
+ wire wb_ex, ertn_flush, pipeline_flush;
+ wire [31:0] csr_rvalue, ex_entry, ex_return;
+-wire [31:0] flush_target = wb_ex ? ex_entry : ex_return;
++// 状态更新在WB提交，随后清除年轻指令并从PC+4重新取指。
++wire wb_commit = w_valid && !wb_ex && !ertn_flush && !reset;
++wire refetch_flush;
++wire [31:0] flush_target = wb_ex ? ex_entry : ertn_flush ? ex_return : w_pc + 32'd4;
+ wire has_int;
+ wire inst_csrrd, inst_csrwr, inst_csrxchg, inst_csr, inst_syscall, inst_ertn;
+ //异常和计时器指令译码
+@@ -193,6 +196,20 @@ assign inst_csrwr = inst_csr && rj == 1;
+ assign inst_csrxchg = inst_csr && rj != 0 && rj != 1;
+ assign inst_syscall = id_inst[31:15] == 17'h56;
+ assign inst_ertn = id_inst == 32'h06483800;
++// exp18：TLB维护指令；INVTLB的rd域是操作码，不是通用寄存器目的地址。
++wire inst_tlbsrch = id_inst == 32'h06482800;
++wire inst_tlbrd   = id_inst == 32'h06482c00;
++wire inst_tlbwr   = id_inst == 32'h06483000;
++wire inst_tlbfill = id_inst == 32'h06483400;
++wire inst_invtlb  = id_inst[31:15] == 17'h0c93 && rd <= 5'd6;
++wire inst_tlb = inst_tlbsrch | inst_tlbrd | inst_tlbwr | inst_tlbfill | inst_invtlb;
++wire [4:0] id_tlb_op = {inst_invtlb, inst_tlbfill, inst_tlbwr, inst_tlbrd, inst_tlbsrch};
++reg [4:0] ex_tlb_op, m_tlb_op, w_tlb_op;
++reg [4:0] ex_invtlb_op, m_invtlb_op, w_invtlb_op;
++reg [9:0] m_invtlb_asid, w_invtlb_asid;
++reg [18:0] m_invtlb_vppn, w_invtlb_vppn;
++reg m_tlb_found, w_tlb_found;
++reg [3:0] m_tlb_index, w_tlb_index;
+ reg id_valid, ex_valid, m_valid, w_valid;
+ //ID段异常判断由译码器完成，核内连接译码结果并传递异常信息
+ wire [63:0] id_decoded_inst = {
+@@ -205,7 +222,8 @@ wire [63:0] id_decoded_inst = {
+     inst_mod_w, inst_mod_wu, inst_blt, inst_bge, inst_bltu, inst_bgeu,
+     inst_ld_b, inst_ld_h, inst_ld_bu, inst_ld_hu, inst_st_b, inst_st_h,
+     inst_csr, inst_syscall, inst_break, inst_ertn,
+-    inst_rdcntid, inst_rdcntvl, inst_rdcntvh
++    inst_rdcntid, inst_rdcntvl, inst_rdcntvh,
++    inst_tlbsrch, inst_tlbrd, inst_tlbwr, inst_tlbfill, inst_invtlb
+ };
+ wire inst_known;
+ wire id_adef;
+@@ -242,14 +260,101 @@ wire ex_ale = ex_valid && (ex_mem_we || ex_res_from_mem) &&
+ wire ex_fault = ex_exception || ex_ale;
+ assign wb_ex = w_valid && w_exception && !reset;
+ assign ertn_flush = w_valid && w_ertn && !wb_ex && !reset;
+-assign pipeline_flush = wb_ex | ertn_flush;
++assign refetch_flush = wb_commit && (w_csr_we || |w_tlb_op);
++assign pipeline_flush = wb_ex | ertn_flush | refetch_flush;
++// exp18：TLB与CSR的独立接口；本阶段仍使用直接地址，地址翻译在任务19完成。
++wire [31:0] csr_tlbidx, csr_tlbehi, csr_tlbelo0, csr_tlbelo1, csr_asid;
++wire tlb_write_e;
++wire tlb_s1_found;
++wire [3:0] tlb_s1_index;
++wire tlb_r_e, tlb_r_g;
++wire [18:0] tlb_r_vppn;
++wire [5:0] tlb_r_ps;
++wire [9:0] tlb_r_asid;
++wire [19:0] tlb_r_ppn0, tlb_r_ppn1;
++wire [1:0] tlb_r_plv0, tlb_r_plv1, tlb_r_mat0, tlb_r_mat1;
++wire tlb_r_d0, tlb_r_d1, tlb_r_v0, tlb_r_v1;
++wire [31:0] tlb_r_tlbehi = {tlb_r_vppn, 13'b0};
++wire [31:0] tlb_r_tlbelo0 = {4'b0, tlb_r_ppn0, 1'b0, tlb_r_g,
++                            tlb_r_mat0, tlb_r_plv0, tlb_r_d0, tlb_r_v0};
++wire [31:0] tlb_r_tlbelo1 = {4'b0, tlb_r_ppn1, 1'b0, tlb_r_g,
++                            tlb_r_mat1, tlb_r_plv1, tlb_r_d1, tlb_r_v1};
++// 伪随机替换索引随时钟推进，TLBFILL只在WB提交时采样。
++reg [15:0] tlb_random;
++always @(posedge clk) begin
++    if (reset) tlb_random <= 16'h0001;
++    else tlb_random <= {tlb_random[14:0],
++                       tlb_random[15] ^ tlb_random[13] ^ tlb_random[12] ^ tlb_random[10]};
++end
++wire wb_invtlb = wb_commit && w_tlb_op[4];
++tlb #(.TLBNUM(16)) u_tlb (
++    .clk(clk),
++    .s0_vppn(19'b0), .s0_va_bit12(1'b0), .s0_asid(csr_asid[9:0]),
++    .s0_found(), .s0_index(), .s0_ppn(), .s0_ps(), .s0_plv(), .s0_mat(), .s0_d(), .s0_v(),
++    .s1_vppn(wb_invtlb ? w_invtlb_vppn : csr_tlbehi[31:13]),
++    .s1_va_bit12(1'b0), .s1_asid(wb_invtlb ? w_invtlb_asid : csr_asid[9:0]),
++    .s1_found(tlb_s1_found), .s1_index(tlb_s1_index),
++    .s1_ppn(), .s1_ps(), .s1_plv(), .s1_mat(), .s1_d(), .s1_v(),
++    .invtlb_valid(wb_invtlb), .invtlb_op(w_invtlb_op),
++    .we(wb_commit && (w_tlb_op[2] || w_tlb_op[3])),
++    .w_index(w_tlb_op[3] ? tlb_random[3:0] : csr_tlbidx[3:0]),
++    .w_e(tlb_write_e), .w_vppn(csr_tlbehi[31:13]), .w_ps(csr_tlbidx[29:24]),
++    .w_asid(csr_asid[9:0]), .w_g(csr_tlbelo0[6] && csr_tlbelo1[6]),
++    .w_ppn0(csr_tlbelo0[27:8]), .w_plv0(csr_tlbelo0[3:2]), .w_mat0(csr_tlbelo0[5:4]),
++    .w_d0(csr_tlbelo0[1]), .w_v0(csr_tlbelo0[0]),
++    .w_ppn1(csr_tlbelo1[27:8]), .w_plv1(csr_tlbelo1[3:2]), .w_mat1(csr_tlbelo1[5:4]),
++    .w_d1(csr_tlbelo1[1]), .w_v1(csr_tlbelo1[0]),
++    .r_index(csr_tlbidx[3:0]), .r_e(tlb_r_e), .r_vppn(tlb_r_vppn), .r_ps(tlb_r_ps),
++    .r_asid(tlb_r_asid), .r_g(tlb_r_g),
++    .r_ppn0(tlb_r_ppn0), .r_plv0(tlb_r_plv0), .r_mat0(tlb_r_mat0),
++    .r_d0(tlb_r_d0), .r_v0(tlb_r_v0),
++    .r_ppn1(tlb_r_ppn1), .r_plv1(tlb_r_plv1), .r_mat1(tlb_r_mat1),
++    .r_d1(tlb_r_d1), .r_v1(tlb_r_v1)
++);
++
++// TLBSRCH在EX使用1号查找口，其结果与指令一起送到WB更新TLBIDX。
++// INVTLB的源操作数也随流水锁存，但失效操作推迟到WB，避免年轻指令提前改动TLB。
++always @(posedge clk) begin
++    if (reset || pipeline_flush) begin
++        ex_tlb_op <= 0; ex_invtlb_op <= 0;
++    end else if (!mem_busy && !div_busy) begin
++        ex_tlb_op <= (id_valid && !stall && !id_exception) ? id_tlb_op : 5'b0;
++        ex_invtlb_op <= rd;
++    end
++    if (reset || pipeline_flush) begin
++        m_tlb_op <= 0; m_invtlb_op <= 0; m_invtlb_asid <= 0; m_invtlb_vppn <= 0;
++        m_tlb_found <= 0; m_tlb_index <= 0;
++    end else if (!mem_busy) begin
++        m_tlb_op <= (!div_busy && ex_valid && !ex_fault) ? ex_tlb_op : 5'b0;
++        m_invtlb_op <= ex_invtlb_op;
++        m_invtlb_asid <= ex_rj_value[9:0]; m_invtlb_vppn <= ex_rkd_value[31:13];
++        m_tlb_found <= tlb_s1_found; m_tlb_index <= tlb_s1_index;
++    end
++    if (reset || pipeline_flush || mem_busy) begin
++        w_tlb_op <= 0; w_invtlb_op <= 0; w_invtlb_asid <= 0; w_invtlb_vppn <= 0;
++        w_tlb_found <= 0; w_tlb_index <= 0;
++    end else begin
++        w_tlb_op <= m_tlb_op; w_invtlb_op <= m_invtlb_op;
++        w_invtlb_asid <= m_invtlb_asid; w_invtlb_vppn <= m_invtlb_vppn;
++        w_tlb_found <= m_tlb_found; w_tlb_index <= m_tlb_index;
++    end
++end
+ csr u_csr(
+     .clk(clk), .reset(reset), .num(w_csr_num),
+-    .we(w_valid && w_csr_we && !pipeline_flush && !reset),
++    .we(wb_commit && w_csr_we),
+     .wmask(w_csr_mask), .wvalue(w_csr_value), .rvalue(csr_rvalue),
+     .wb_ex(wb_ex), .ertn_flush(ertn_flush), .wb_pc(w_pc),
+     .wb_ecode(w_ecode), .wb_badv(w_badv), .hw_int(hw_int), .has_int(has_int),
+-    .ex_entry(ex_entry), .ex_return(ex_return)
++    .ex_entry(ex_entry), .ex_return(ex_return),
++    .csr_tlbidx(csr_tlbidx), .csr_tlbehi(csr_tlbehi),
++    .csr_tlbelo0(csr_tlbelo0), .csr_tlbelo1(csr_tlbelo1),
++    .csr_asid(csr_asid), .tlb_write_e(tlb_write_e),
++    .tlbsrch_we(wb_commit && w_tlb_op[0]),
++    .tlbsrch_found(w_tlb_found), .tlbsrch_index(w_tlb_index),
++    .tlbrd_we(wb_commit && w_tlb_op[1]), .tlb_r_e(tlb_r_e),
++    .tlb_r_ps(tlb_r_ps), .tlb_r_asid(tlb_r_asid),
++    .tlb_r_tlbehi(tlb_r_tlbehi),
++    .tlb_r_tlbelo0(tlb_r_tlbelo0), .tlb_r_tlbelo1(tlb_r_tlbelo1)
+ );
+ //异常和CSR信息随流水线传递，气泡由valid标记
+ always @(posedge clk) begin
+@@ -554,7 +659,7 @@ assign dst_is_r1     = inst_bl;
+ assign gr_we         = ~inst_st_w & ~inst_st_b & ~inst_st_h
+                      & ~inst_beq & ~inst_bne & ~inst_b
+                      & ~inst_blt & ~inst_bge & ~inst_bltu & ~inst_bgeu
+-                     & ~inst_syscall & ~inst_ertn;
++                     & ~inst_syscall & ~inst_ertn & ~inst_tlb;
+ assign mem_we        = inst_st_w | inst_st_b | inst_st_h;
+ assign dest          = inst_rdcntid ? rj : (dst_is_r1 ? 5'd1 : rd);
+ 
+@@ -902,21 +1007,24 @@ assign rkd_value = ex_fwd2 ? ex_result    :
+ //exp12：CSR返回值在EX/MEM尚未就绪，RAW后继阻塞到WB再前递，处理方法与load类似
+ //CSR编码中的rj=0/1仅用于区分csrrd/csrwr，不是真实源操作数；只有csrxchg读取rj掩码
+ //csrwr/csrxchg还需通过uses_rkd检查原rd写数据的相关；syscall/ertn不读取rj
+-wire id_uses_rj = (inst_rdcntid | inst_rdcntvl | inst_rdcntvh | inst_break) ? 1'b0 : inst_csr ? inst_csrxchg : (~inst_lu12i_w & ~inst_b & ~inst_bl & ~inst_pcaddu12i & ~inst_syscall & ~inst_ertn);
++wire id_uses_rj = inst_tlb ? inst_invtlb : (inst_rdcntid | inst_rdcntvl | inst_rdcntvh | inst_break) ? 1'b0 : inst_csr ? inst_csrxchg : (~inst_lu12i_w & ~inst_b & ~inst_bl & ~inst_pcaddu12i & ~inst_syscall & ~inst_ertn);
+ wire id_uses_rkd = src_reg_is_rd | inst_add_w | inst_sub_w
+                  | inst_slt | inst_sltu | inst_nor | inst_and
+                  | inst_or  | inst_xor
+                  | inst_sll_w | inst_srl_w | inst_sra_w
+                  | inst_mul_w | inst_mulh_w | inst_mulh_wu
+-                 | inst_div_w | inst_div_wu | inst_mod_w | inst_mod_wu;
++                 | inst_div_w | inst_div_wu | inst_mod_w | inst_mod_wu | inst_invtlb;
+ wire id_src1_hazard = id_uses_rj  & (rj != 5'd0) &
+                       ( (ex_gr_we & (ex_res_from_mem | ex_is_div | ex_csr) & (ex_dest == rj))
+                       | (~ex_fwd1 & m_gr_we & (m_res_from_mem | m_csr) & (m_dest == rj)) );
+ wire id_src2_hazard = id_uses_rkd & (rf_raddr2 != 5'd0) &
+                       ( (ex_gr_we & (ex_res_from_mem | ex_is_div | ex_csr) & (ex_dest == rf_raddr2))
+                       | (~ex_fwd2 & m_gr_we & (m_res_from_mem | m_csr) & (m_dest == rf_raddr2)) );
+-//等待前面的CSR写完成后再判断中断
+-wire csr_int_hazard = (ex_valid && ex_csr_we) || (m_valid && m_csr_we) || (w_valid && w_csr_we);
++// CSR写与TLB维护串行化：后继在ID等待旧指令提交，状态变更后刷新并重取。
++// 同时处理TLBSRCH/TLBRD与后续CSR指令之间的数据相关。
++wire csr_int_hazard = (ex_valid && (ex_csr_we || |ex_tlb_op))
++                   || (m_valid && (m_csr_we || |m_tlb_op))
++                   || (w_valid && (w_csr_we || |w_tlb_op));
+ assign stall = id_valid && (id_src1_hazard | id_src2_hazard | csr_int_hazard);
+ 
+ //WB段：从已锁存的load响应中组合选择并扩展，拍末写回
+@@ -942,7 +1050,8 @@ assign mem_result   = ld_data;
+ assign final_result = w_csr ? csr_rvalue : (w_res_from_mem ? mem_result : w_alu_result);
+ 
+ //exp12：异常/返回及复位期间禁止写回，debug写使能同步取rf_we，取消指令不会进入trace
+-assign rf_we    = w_gr_we && (w_dest != 5'd0) && !pipeline_flush && !reset;
++// refetch只取消年轻指令，不能取消当前CSRWR/CSRXCHG返回旧值的写回。
++assign rf_we    = w_gr_we && (w_dest != 5'd0) && !wb_ex && !ertn_flush && !reset;
+ assign rf_waddr = w_dest;
+ assign rf_wdata = final_result;
+ 
+diff --git a/myCPU/csr.v b/myCPU/csr.v
+index 5a3ec11..51e4a1b 100644
+--- a/myCPU/csr.v
++++ b/myCPU/csr.v
+@@ -12,7 +12,16 @@ module csr(
+     input wire [31:0] wb_badv,
+     input wire [7:0] hw_int,
+     output wire has_int,
+-    output wire [31:0] ex_entry, ex_return
++    output wire [31:0] ex_entry, ex_return,
++    // exp18：CSR与TLB维护接口，提交使能由CPU的WB段产生。
++    output wire [31:0] csr_tlbidx, csr_tlbehi, csr_tlbelo0, csr_tlbelo1, csr_asid,
++    output wire tlb_write_e,
++    input wire tlbsrch_we, tlbsrch_found,
++    input wire [3:0] tlbsrch_index,
++    input wire tlbrd_we, tlb_r_e,
++    input wire [5:0] tlb_r_ps,
++    input wire [9:0] tlb_r_asid,
++    input wire [31:0] tlb_r_tlbehi, tlb_r_tlbelo0, tlb_r_tlbelo1
+ );
+ reg [2:0] crmd, prmd;
+ reg [12:0] ecfg_lie;
+@@ -23,6 +32,16 @@ reg [5:0] estat_ecode;
+ reg [31:0] era, badv, tid, tcfg, timer_cnt;
+ reg [25:0] eentry;
+ reg [31:0] save0, save1, save2, save3;
++reg [31:0] tlbidx, tlbehi, tlbelo0, tlbelo1;
++reg [9:0] asid;
++reg [25:0] tlbrentry;
++assign csr_tlbidx = tlbidx;
++assign csr_tlbehi = tlbehi;
++assign csr_tlbelo0 = tlbelo0;
++assign csr_tlbelo1 = tlbelo1;
++assign csr_asid = {8'b0, 8'd10, 6'b0, asid};
++// 重填异常处理时强制填入有效项，其余情况由TLBIDX.NE决定E。
++assign tlb_write_e = (estat_ecode == 6'h3f) || !tlbidx[31];
+ wire [12:0] estat_is = {1'b0, estat_timer, 1'b0, estat_hw, estat_sw};
+ wire [31:0] merged = (wmask & wvalue) | (~wmask & rvalue);
+ wire sw_write = we && !wb_ex && !ertn_flush;
+@@ -40,6 +59,12 @@ always @(*) begin
+         14'h006: rvalue = era;
+         14'h007: rvalue = badv;
+         14'h00c: rvalue = {eentry, 6'b0};
++        14'h010: rvalue = tlbidx;
++        14'h011: rvalue = tlbehi;
++        14'h012: rvalue = tlbelo0;
++        14'h013: rvalue = tlbelo1;
++        14'h018: rvalue = csr_asid;
++        14'h088: rvalue = {tlbrentry, 6'b0};
+         14'h030: rvalue = save0;
+         14'h031: rvalue = save1;
+         14'h032: rvalue = save2;
+@@ -59,6 +84,8 @@ always @(posedge clk) begin
+         era <= 0; badv <= 0; eentry <= 0; tid <= 0;
+         save0 <= 0; save1 <= 0; save2 <= 0; save3 <= 0;
+         tcfg <= 0; timer_cnt <= 32'hffffffff;
++        tlbidx <= 0; tlbehi <= 0; tlbelo0 <= 0; tlbelo1 <= 0;
++        asid <= 0; tlbrentry <= 0;
+     end else begin
+         estat_hw <= hw_int;
+         //定时器中断
+@@ -86,6 +113,12 @@ always @(posedge clk) begin
+                 14'h005: estat_sw <= merged[1:0];
+                 14'h006: era <= merged;
+                 14'h00c: eentry <= merged[31:6];
++                14'h010: tlbidx <= merged & 32'hbf00000f;
++                14'h011: tlbehi <= merged & 32'hffffe000;
++                14'h012: tlbelo0 <= merged & 32'h0fffff7f;
++                14'h013: tlbelo1 <= merged & 32'h0fffff7f;
++                14'h018: asid <= merged[9:0];
++                14'h088: tlbrentry <= merged[31:6];
+                 14'h030: save0 <= merged;
+                 14'h031: save1 <= merged;
+                 14'h032: save2 <= merged;
+@@ -94,6 +127,20 @@ always @(posedge clk) begin
+                 14'h041: tcfg <= merged;
+             endcase
+         end
++        // TLBSRCH只修改NE和命中索引，未命中时保留原索引和PS。
++        else if (tlbsrch_we) begin
++            tlbidx[31] <= !tlbsrch_found;
++            if (tlbsrch_found) tlbidx[3:0] <= tlbsrch_index;
++        end
++        // TLBRD无效项时必须清空映射信息，Index域仍保持不变。
++        else if (tlbrd_we) begin
++            tlbidx[31] <= !tlb_r_e;
++            tlbidx[29:24] <= tlb_r_e ? tlb_r_ps : 6'b0;
++            asid <= tlb_r_e ? tlb_r_asid : 10'b0;
++            tlbehi <= tlb_r_e ? tlb_r_tlbehi : 32'b0;
++            tlbelo0 <= tlb_r_e ? tlb_r_tlbelo0 : 32'b0;
++            tlbelo1 <= tlb_r_e ? tlb_r_tlbelo1 : 32'b0;
++        end
+     end
+ end
+ endmodule
